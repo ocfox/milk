@@ -2,6 +2,56 @@ use crate::model::color::ColorDesc;
 use crate::model::pixel::{Geometry, PixelFormat};
 use crate::wayland::shm::ShmBuffer;
 
+/// Wayland `wl_output::Transform` applied by the compositor to captured buffer contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BufferTransform {
+    #[default]
+    Normal,
+    Rot90,
+    Rot180,
+    Rot270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+impl BufferTransform {
+    /// Returns true when the buffer axes are swapped relative to the upright logical image.
+    #[inline]
+    pub const fn is_swapped(self) -> bool {
+        matches!(
+            self,
+            Self::Rot90 | Self::Rot270 | Self::Flipped90 | Self::Flipped270
+        )
+    }
+
+    /// Returns the upright image dimensions `(width, height)` for a raw buffer of `(buf_w, buf_h)`.
+    #[inline]
+    pub const fn upright_size(self, buf_w: u32, buf_h: u32) -> (u32, u32) {
+        if self.is_swapped() {
+            (buf_h, buf_w)
+        } else {
+            (buf_w, buf_h)
+        }
+    }
+
+    /// Maps an upright logical pixel `(sx, sy)` inside `(uw, uh)` to raw buffer coordinates `(bx, by)`.
+    #[inline]
+    pub const fn map_to_buffer(self, sx: usize, sy: usize, uw: usize, uh: usize) -> (usize, usize) {
+        match self {
+            Self::Normal => (sx, sy),
+            Self::Rot90 => (sy, uw - 1 - sx),
+            Self::Rot180 => (uw - 1 - sx, uh - 1 - sy),
+            Self::Rot270 => (uh - 1 - sy, sx),
+            Self::Flipped => (uw - 1 - sx, sy),
+            Self::Flipped90 => (sy, sx),
+            Self::Flipped180 => (sx, uh - 1 - sy),
+            Self::Flipped270 => (uh - 1 - sy, uw - 1 - sx),
+        }
+    }
+}
+
 /// Borrowed raw pixel view from a captured compositor buffer.
 pub struct RawFrame<'a> {
     pub data: &'a [u8],
@@ -9,8 +59,15 @@ pub struct RawFrame<'a> {
     pub height: u32,
     pub stride: u32,
     pub format: PixelFormat,
-    pub y_invert: bool,
+    pub transform: BufferTransform,
     pub color: ColorDesc,
+}
+
+impl RawFrame<'_> {
+    #[inline]
+    pub const fn upright_size(&self) -> (u32, u32) {
+        self.transform.upright_size(self.width, self.height)
+    }
 }
 
 /// Output frame backed directly by its captured `memfd` SHM buffer (zero copy).
@@ -20,8 +77,10 @@ pub struct CapturedOutput {
     pub height: u32,
     pub stride: u32,
     pub format: PixelFormat,
-    pub y_invert: bool,
+    pub transform: BufferTransform,
     pub color: ColorDesc,
+    /// Physical pixel density as `(pixels_per_meter_x, pixels_per_meter_y)` for PNG `pHYs`.
+    pub ppm: Option<(u32, u32)>,
     pub shm: ShmBuffer,
 }
 
@@ -33,9 +92,14 @@ impl CapturedOutput {
             height: self.height,
             stride: self.stride,
             format: self.format,
-            y_invert: self.y_invert,
+            transform: self.transform,
             color: self.color,
         }
+    }
+
+    #[inline]
+    pub const fn upright_size(&self) -> (u32, u32) {
+        self.transform.upright_size(self.width, self.height)
     }
 }
 
@@ -76,12 +140,14 @@ pub enum PixelBuffer {
         width: u32,
         height: u32,
         channels: Channels,
+        ppm: Option<(u32, u32)>,
         data: Vec<u8>,
     },
     U16 {
         width: u32,
         height: u32,
         channels: Channels,
+        ppm: Option<(u32, u32)>,
         data: Vec<u16>,
         color: ColorDesc,
         clli: Option<ContentLightLevel>,
@@ -98,6 +164,7 @@ impl PixelBuffer {
             width,
             height,
             channels,
+            ppm: None,
             data: vec![0u8; len],
         }
     }
@@ -111,9 +178,16 @@ impl PixelBuffer {
             width,
             height,
             channels,
+            ppm: None,
             data: vec![0u16; len],
             color,
             clli: None,
+        }
+    }
+
+    pub fn set_ppm(&mut self, ppm: Option<(u32, u32)>) {
+        match self {
+            Self::U8 { ppm: dst, .. } | Self::U16 { ppm: dst, .. } => *dst = ppm,
         }
     }
 

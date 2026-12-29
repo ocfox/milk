@@ -281,7 +281,6 @@ pub fn tonemap_to_u8(
         height,
     } = rect;
     let ch = channels.count();
-    let src_row_bytes = width * 4;
     let dst_row_bytes = width * ch;
     if dst.len() < dst_row_bytes * height {
         return Err(MilkError::CaptureFailed(
@@ -310,22 +309,12 @@ pub fn tonemap_to_u8(
             | PixelFormat::Abgr8888
     );
     let is_10bit = raw.format.is_10bit();
-    let stride = raw.stride as usize;
-    let total_h = raw.height as usize;
-    let y_invert = raw.y_invert;
 
     dst[..dst_row_bytes * height]
         .par_chunks_exact_mut(dst_row_bytes)
         .enumerate()
         .for_each(|(y, dst_row)| {
-            let logical_y = src_y_origin + y;
-            let buf_y = if y_invert {
-                total_h - 1 - logical_y
-            } else {
-                logical_y
-            };
-            let off = buf_y * stride + src_x * 4;
-            let src_row = &raw.data[off..off + src_row_bytes];
+            let src_row = super::read_upright_row(raw, src_x, src_y_origin + y, width);
             let (src_px, _) = src_row.as_chunks::<4>();
 
             for (idx, s) in src_px.iter().enumerate() {

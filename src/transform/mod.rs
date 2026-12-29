@@ -5,10 +5,11 @@ pub mod tonemap;
 use crate::cli::ToneMapAlgo;
 use crate::error::MilkError;
 use crate::model::color::ColorDesc;
-use crate::model::frame::{CapturedOutput, Channels, PixelBuffer, RawFrame};
+use crate::model::frame::{BufferTransform, CapturedOutput, Channels, PixelBuffer, RawFrame};
 use crate::model::pixel::Geometry;
+use std::borrow::Cow;
 
-/// Physical pixel rectangle inside a `RawFrame`.
+/// Physical pixel rectangle inside an upright-oriented `RawFrame`.
 #[derive(Debug, Clone, Copy)]
 pub struct SampleRect {
     pub x: usize,
@@ -17,7 +18,43 @@ pub struct SampleRect {
     pub height: usize,
 }
 
+/// Fetches one upright-oriented row slice from `raw`, borrowing directly for
+/// `Normal` / `Flipped180` and remapping pixels for rotated/flipped transforms.
+#[inline]
+pub(crate) fn read_upright_row<'a>(
+    raw: &'a RawFrame<'_>,
+    src_x: usize,
+    logical_y: usize,
+    width: usize,
+) -> Cow<'a, [u8]> {
+    let stride = raw.stride as usize;
+    let row_bytes = width * 4;
+    let (uw, uh) = raw.upright_size();
+    let uw = uw as usize;
+    let uh = uh as usize;
+    match raw.transform {
+        BufferTransform::Normal => {
+            let off = logical_y * stride + src_x * 4;
+            Cow::Borrowed(&raw.data[off..off + row_bytes])
+        }
+        BufferTransform::Flipped180 => {
+            let off = (uh - 1 - logical_y) * stride + src_x * 4;
+            Cow::Borrowed(&raw.data[off..off + row_bytes])
+        }
+        other => {
+            let mut tmp = vec![0u8; row_bytes];
+            for x in 0..width {
+                let (bx, by) = other.map_to_buffer(src_x + x, logical_y, uw, uh);
+                let off = by * stride + bx * 4;
+                tmp[x * 4..x * 4 + 4].copy_from_slice(&raw.data[off..off + 4]);
+            }
+            Cow::Owned(tmp)
+        }
+    }
+}
+
 pub(crate) fn validate_frame_bounds(raw: &RawFrame<'_>, rect: SampleRect) -> Result<(), MilkError> {
+    let (upright_w, upright_h) = raw.upright_size();
     let end_x = rect
         .x
         .checked_add(rect.width)
@@ -26,10 +63,10 @@ pub(crate) fn validate_frame_bounds(raw: &RawFrame<'_>, rect: SampleRect) -> Res
         .y
         .checked_add(rect.height)
         .ok_or_else(|| MilkError::CaptureFailed("crop y overflow".to_string()))?;
-    if end_x > raw.width as usize || end_y > raw.height as usize {
+    if end_x > upright_w as usize || end_y > upright_h as usize {
         return Err(MilkError::CaptureFailed(format!(
-            "crop ({},{} {}x{}) exceeds frame {}x{}",
-            rect.x, rect.y, rect.width, rect.height, raw.width, raw.height
+            "crop ({},{} {}x{}) exceeds upright frame {}x{}",
+            rect.x, rect.y, rect.width, rect.height, upright_w, upright_h
         )));
     }
     let row_bytes = (raw.width as usize)
@@ -56,11 +93,70 @@ pub(crate) fn validate_frame_bounds(raw: &RawFrame<'_>, rect: SampleRect) -> Res
     Ok(())
 }
 
+/// Bilinearly resamples an 8-bit tightly packed `src` image into `slice`'s destination rect.
+fn blit_bilinear(
+    src: &[u8],
+    canvas: &mut [u8],
+    canvas_stride: usize,
+    slice: &crop::BlitSlice,
+    ch: usize,
+) {
+    let src_w = slice.src_w as usize;
+    let src_h = slice.src_h as usize;
+    let dst_w = slice.dst_w as usize;
+    let dst_h = slice.dst_h as usize;
+    let dst_x = slice.dst_x;
+    let dst_y = slice.dst_y;
+    let sx_scale = src_w as f64 / dst_w as f64;
+    let sy_scale = src_h as f64 / dst_h as f64;
+    let max_sx = src_w.saturating_sub(1);
+    let max_sy = src_h.saturating_sub(1);
+
+    for dy in 0..dst_h {
+        let fy = ((dy as f64 + 0.5) * sy_scale - 0.5).clamp(0.0, max_sy as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(max_sy);
+        let wy = fy - y0 as f64;
+        let wy0 = 1.0 - wy;
+
+        let dst_row_off = (dst_y + dy) * canvas_stride + dst_x * ch;
+        let src_row0 = y0 * src_w * ch;
+        let src_row1 = y1 * src_w * ch;
+
+        for dx in 0..dst_w {
+            let fx = ((dx as f64 + 0.5) * sx_scale - 0.5).clamp(0.0, max_sx as f64);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(max_sx);
+            let wx = fx - x0 as f64;
+            let wx0 = 1.0 - wx;
+
+            let p00 = src_row0 + x0 * ch;
+            let p10 = src_row0 + x1 * ch;
+            let p01 = src_row1 + x0 * ch;
+            let p11 = src_row1 + x1 * ch;
+
+            let w00 = wx0 * wy0;
+            let w10 = wx * wy0;
+            let w01 = wx0 * wy;
+            let w11 = wx * wy;
+
+            let dst_off = dst_row_off + dx * ch;
+            for c in 0..ch {
+                let v = src[p00 + c] as f64 * w00
+                    + src[p10 + c] as f64 * w10
+                    + src[p01 + c] as f64 * w01
+                    + src[p11 + c] as f64 * w11;
+                canvas[dst_off + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 /// Transforms captured outputs into the final pixel buffer for encoding.
 ///
 /// When `hdr` is true and the source frame is 10-bit HDR, preserves 10-bit data
-/// promoted to 16-bit RGBA (`[0, 65535]`) with its original `ColorDesc`.
-/// Otherwise, produces tightly packed 8-bit sRGB RGBA with the chosen tone mapper.
+/// promoted to 16-bit RGB/RGBA (`[0, 65535]`) with its original `ColorDesc`.
+/// Otherwise, produces tightly packed 8-bit sRGB RGB/RGBA with the chosen tone mapper.
 pub fn process_outputs(
     outputs: &[CapturedOutput],
     crop_region: Option<Geometry>,
@@ -89,6 +185,7 @@ pub fn process_outputs(
 
         if hdr && raw.color.is_hdr() && raw.format.is_10bit() {
             let mut buf = PixelBuffer::new_u16(cw, ch, channels, raw.color);
+            buf.set_ppm(out.ppm);
             if let PixelBuffer::U16 { data, clli, .. } = &mut buf {
                 *clli = simd::unpack_10bit_to_u16(&raw, rect, channels, data)?;
             }
@@ -96,6 +193,7 @@ pub fn process_outputs(
         }
 
         let mut buf = PixelBuffer::new_u8(cw, ch, channels);
+        buf.set_ppm(out.ppm);
         if let PixelBuffer::U8 { data, .. } = &mut buf {
             if raw.color.is_hdr() {
                 tonemap::tonemap_to_u8(&raw, rect, channels, data, tonemap)?;
@@ -119,7 +217,13 @@ pub fn process_outputs(
     };
     let ch_count = channels.count();
     let primary_color: ColorDesc = outputs[0].color;
+    let best_ppm = plan
+        .slices
+        .iter()
+        .filter_map(|s| outputs[s.output_index].ppm)
+        .max_by_key(|(x, y)| (*x).max(*y));
     let mut canvas = PixelBuffer::new_u8(plan.canvas_width, plan.canvas_height, channels);
+    canvas.set_ppm(best_ppm);
     let PixelBuffer::U8 {
         data: canvas_data, ..
     } = &mut canvas
@@ -131,26 +235,32 @@ pub fn process_outputs(
     for slice in &plan.slices {
         let out = &outputs[slice.output_index];
         let raw = out.as_raw();
-        let w = slice.width as usize;
-        let h = slice.height as usize;
+        let sw = slice.src_w as usize;
+        let sh = slice.src_h as usize;
+        let dw = slice.dst_w as usize;
+        let dh = slice.dst_h as usize;
         let rect = SampleRect {
             x: slice.src_x,
             y: slice.src_y,
-            width: w,
-            height: h,
+            width: sw,
+            height: sh,
         };
-        let mut temp = vec![0u8; w * h * ch_count];
+        let mut temp = vec![0u8; sw * sh * ch_count];
         if raw.color.is_hdr() {
             tonemap::tonemap_to_u8(&raw, rect, channels, &mut temp, tonemap)?;
         } else {
             simd::swizzle_to_u8(&raw, rect, channels, &mut temp)?;
         }
-        let row_bytes = w * ch_count;
-        for row in 0..h {
-            let src_off = row * row_bytes;
-            let dst_off = (slice.dst_y + row) * canvas_stride + slice.dst_x * ch_count;
-            canvas_data[dst_off..dst_off + row_bytes]
-                .copy_from_slice(&temp[src_off..src_off + row_bytes]);
+        if sw == dw && sh == dh {
+            let row_bytes = sw * ch_count;
+            for row in 0..sh {
+                let src_off = row * row_bytes;
+                let dst_off = (slice.dst_y + row) * canvas_stride + slice.dst_x * ch_count;
+                canvas_data[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&temp[src_off..src_off + row_bytes]);
+            }
+        } else {
+            blit_bilinear(&temp, canvas_data, canvas_stride, slice, ch_count);
         }
     }
 

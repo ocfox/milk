@@ -17,6 +17,11 @@ fn run() -> Result<(), MilkError> {
         return Ok(());
     };
 
+    if config.delay > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(config.delay));
+    }
+
+    let keep_hdr = config.hdr || config.format == cli::ImageFormat::Uhdr;
     let start = Instant::now();
     let outputs = wayland::capture::capture_outputs(
         config.output.as_deref(),
@@ -26,7 +31,7 @@ fn run() -> Result<(), MilkError> {
             config.geometry
         },
         config.cursor,
-        config.hdr,
+        keep_hdr,
     )?;
     let cap_ms = start.elapsed().as_secs_f64() * MS_PER_SEC;
 
@@ -40,7 +45,7 @@ fn run() -> Result<(), MilkError> {
     };
 
     let t_xform = Instant::now();
-    let pixels = transform::process_outputs(&outputs, geometry, config.hdr, config.tonemap)?;
+    let pixels = transform::process_outputs(&outputs, geometry, keep_hdr, config.tonemap)?;
     let xform_ms = t_xform.elapsed().as_secs_f64() * MS_PER_SEC;
 
     let (w, h) = pixels.dimensions();

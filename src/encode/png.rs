@@ -7,6 +7,26 @@ use png::{BitDepth, ColorType, Compression, DeflateCompression, Encoder, Filter}
 const CHUNK_CICP: ChunkType = ChunkType(*b"cICP");
 const CHUNK_MDCV: ChunkType = ChunkType(*b"mDCV");
 const CHUNK_CLLI: ChunkType = ChunkType(*b"cLLI");
+const CHUNK_PHYS: ChunkType = ChunkType(*b"pHYs");
+
+fn write_phys_chunk<W: std::io::Write>(
+    writer: &mut png::Writer<W>,
+    ppm: Option<(u32, u32)>,
+) -> Result<(), MilkError> {
+    if let Some((px_x, px_y)) = ppm
+        && px_x > 0
+        && px_y > 0
+    {
+        let mut phys = [0u8; 9];
+        phys[0..4].copy_from_slice(&px_x.to_be_bytes());
+        phys[4..8].copy_from_slice(&px_y.to_be_bytes());
+        phys[8] = 1; // unit specifier: meter
+        writer
+            .write_chunk(CHUNK_PHYS, &phys)
+            .map_err(|e| MilkError::Encode(e.to_string()))?;
+    }
+    Ok(())
+}
 
 fn write_hdr_chunks<W: std::io::Write>(
     writer: &mut png::Writer<W>,
@@ -74,7 +94,12 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
         }
 
         match buf {
-            PixelBuffer::U8 { channels, data, .. } => {
+            PixelBuffer::U8 {
+                channels,
+                ppm,
+                data,
+                ..
+            } => {
                 encoder.set_color(if channels.has_alpha() {
                     ColorType::Rgba
                 } else {
@@ -85,6 +110,7 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
                 let mut writer = encoder
                     .write_header()
                     .map_err(|e| MilkError::Encode(e.to_string()))?;
+                write_phys_chunk(&mut writer, *ppm)?;
                 // Tag IEC 61966-2-1 sRGB explicitly via PNG 3.0 cICP as well.
                 writer
                     .write_chunk(CHUNK_CICP, &[1u8, 13u8, 0u8, 1u8])
@@ -95,6 +121,7 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
             }
             PixelBuffer::U16 {
                 channels,
+                ppm,
                 data,
                 color,
                 clli,
@@ -109,6 +136,7 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
                 let mut writer = encoder
                     .write_header()
                     .map_err(|e| MilkError::Encode(e.to_string()))?;
+                write_phys_chunk(&mut writer, *ppm)?;
                 write_hdr_chunks(&mut writer, color, *clli)?;
                 // PNG 16-bit samples are big-endian.
                 let mut be = Vec::with_capacity(data.len() * 2);
@@ -133,6 +161,7 @@ mod tests {
     #[test]
     fn writes_valid_sdr_png() {
         let mut buf = PixelBuffer::new_u8(2, 2, Channels::Rgb);
+        buf.set_ppm(Some((6400, 6400)));
         if let PixelBuffer::U8 { data, .. } = &mut buf {
             data.fill(180);
         }
@@ -140,6 +169,16 @@ mod tests {
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
         // IHDR color type byte at offset 25 should be 2 (RGB, no alpha).
         assert_eq!(bytes[25], 2);
+        let pos = bytes.windows(4).position(|w| w == b"pHYs").unwrap() + 4;
+        assert_eq!(
+            u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()),
+            6400
+        );
+        assert_eq!(
+            u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()),
+            6400
+        );
+        assert_eq!(bytes[pos + 8], 1);
     }
 
     #[test]

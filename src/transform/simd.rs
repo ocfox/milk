@@ -86,7 +86,6 @@ pub fn swizzle_to_u8(
         height,
     } = rect;
     let ch = channels.count();
-    let src_row_bytes = width * 4;
     let dst_row_bytes = width * ch;
     if dst.len() < dst_row_bytes * height {
         return Err(MilkError::CaptureFailed(
@@ -94,9 +93,6 @@ pub fn swizzle_to_u8(
         ));
     }
 
-    let stride = raw.stride as usize;
-    let total_h = raw.height as usize;
-    let y_invert = raw.y_invert;
     let format = raw.format;
     let level = Level::new();
 
@@ -104,14 +100,8 @@ pub fn swizzle_to_u8(
         .par_chunks_exact_mut(dst_row_bytes)
         .enumerate()
         .for_each(|(y, dst_row)| {
-            let logical_y = src_y_origin + y;
-            let buf_y = if y_invert {
-                total_h - 1 - logical_y
-            } else {
-                logical_y
-            };
-            let off = buf_y * stride + src_x * 4;
-            let src_row = &raw.data[off..off + src_row_bytes];
+            let src_row = super::read_upright_row(raw, src_x, src_y_origin + y, width);
+            let src_row = src_row.as_ref();
 
             match channels {
                 Channels::Rgba => {
@@ -232,9 +222,6 @@ pub fn unpack_10bit_to_u16(
         ));
     }
 
-    let stride = raw.stride as usize;
-    let total_h = raw.height as usize;
-    let y_invert = raw.y_invert;
     let format = raw.format;
     let tf = raw.color.transfer;
     let max_lum = raw.color.effective_max_lum();
@@ -244,14 +231,7 @@ pub fn unpack_10bit_to_u16(
         .par_chunks_exact_mut(dst_row_samples)
         .enumerate()
         .map(|(y, dst_row)| {
-            let logical_y = src_y_origin + y;
-            let buf_y = if y_invert {
-                total_h - 1 - logical_y
-            } else {
-                logical_y
-            };
-            let off = buf_y * stride + src_x * 4;
-            let src_row = &raw.data[off..off + width * 4];
+            let src_row = super::read_upright_row(raw, src_x, src_y_origin + y, width);
             let (src_px, _) = src_row.as_chunks::<4>();
 
             let mut row_max = 0.0f64;
@@ -304,6 +284,7 @@ pub fn unpack_10bit_to_u16(
 mod tests {
     use super::*;
     use crate::model::color::ColorDesc;
+    use crate::model::frame::BufferTransform;
 
     #[test]
     fn simd_swizzle_matches_all_8bit_formats_including_tail() {
@@ -318,7 +299,7 @@ mod tests {
             height: 1,
             stride: (n * 4) as u32,
             format: PixelFormat::Xrgb8888,
-            y_invert: false,
+            transform: BufferTransform::Normal,
             color: ColorDesc::default(),
         };
         let rect = SampleRect {
@@ -350,7 +331,7 @@ mod tests {
             height: 2,
             stride: 8,
             format: PixelFormat::Xrgb8888,
-            y_invert: true,
+            transform: BufferTransform::Flipped180,
             color: ColorDesc::default(),
         };
         let mut dst = [0u8; 3];
@@ -367,5 +348,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dst, [120, 110, 100]);
+    }
+
+    #[test]
+    fn rotates_90_ccw_buffer_to_upright() {
+        // Raw buffer 2x2: (0,0)=R, (1,0)=G, (0,1)=B, (1,1)=W (in Xrgb8888 = BGRX)
+        let src = [
+            0, 0, 255, 0, 0, 255, 0, 0,
+            255, 0, 0, 0, 255, 255, 255, 0,
+        ];
+        let raw = RawFrame {
+            data: &src,
+            width: 2,
+            height: 2,
+            stride: 8,
+            format: PixelFormat::Xrgb8888,
+            transform: BufferTransform::Rot90,
+            color: ColorDesc::default(),
+        };
+        let mut dst = [0u8; 12];
+        swizzle_to_u8(
+            &raw,
+            SampleRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            Channels::Rgb,
+            &mut dst,
+        )
+        .unwrap();
+        // map_to_buffer for Rot90: (sx,sy) -> (sy, uw-1-sx)
+        // (0,0)->(0,1)=B, (1,0)->(0,0)=R, (0,1)->(1,1)=W, (1,1)->(1,0)=G
+        assert_eq!(
+            dst,
+            [
+                0, 0, 255, // B
+                255, 0, 0, // R
+                255, 255, 255, // W
+                0, 255, 0, // G
+            ]
+        );
     }
 }

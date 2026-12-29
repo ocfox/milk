@@ -1,6 +1,6 @@
 use crate::cli::ToneMapAlgo;
 use crate::error::MilkError;
-use crate::model::frame::{CapturedOutput, Channels};
+use crate::model::frame::{BufferTransform, CapturedOutput, Channels};
 use crate::model::pixel::{Geometry, PixelFormat};
 use crate::transform::{SampleRect, simd, tonemap};
 use crate::wayland::shm::ShmBuffer;
@@ -200,6 +200,7 @@ struct OverlayState {
     cursor_shape_dev: Option<WpCursorShapeDeviceV1>,
 
     active_output_idx: Option<usize>,
+    press_output_idx: Option<usize>,
     cursor_pos: (i32, i32),
     drag_start: Option<(i32, i32)>,
     selection: Option<Geometry>,
@@ -231,6 +232,7 @@ impl OverlayState {
             keyboard: None,
             cursor_shape_dev: None,
             active_output_idx: None,
+            press_output_idx: None,
             cursor_pos: (0, 0),
             drag_start: None,
             selection: None,
@@ -298,7 +300,10 @@ fn build_preview_buffer(
     qh: &QueueHandle<OverlayState>,
 ) -> Result<PreviewBuffer, MilkError> {
     // Fast path: zero copy, zero allocation, zero CPU loops.
-    if cap.format == PixelFormat::Xrgb8888 && !cap.y_invert && !cap.color.is_hdr() {
+    if cap.format == PixelFormat::Xrgb8888
+        && cap.transform == BufferTransform::Normal
+        && !cap.color.is_hdr()
+    {
         let pool = shm.create_pool(cap.shm.fd(), cap.shm.size() as i32, qh, ());
         let buffer = pool.create_buffer(
             0,
@@ -312,18 +317,19 @@ fn build_preview_buffer(
         return Ok(PreviewBuffer::Reused { pool, buffer });
     }
 
-    // Conversion path: write directly into the mmap'd SHM buffer, then swap R/B per row in parallel.
+    // Conversion path: write directly into the mmap'd SHM buffer in upright orientation.
+    let (uw, uh) = cap.upright_size();
     let mut frame_buf = ShmBuffer::new(
         shm,
-        cap.width as i32,
-        cap.height as i32,
-        (cap.width * 4) as i32,
+        uw as i32,
+        uh as i32,
+        (uw * 4) as i32,
         WlShmFormat::Xrgb8888,
         qh,
     )?;
     let raw = cap.as_raw();
-    let w = cap.width as usize;
-    let h = cap.height as usize;
+    let w = uw as usize;
+    let h = uh as usize;
     let dst = frame_buf.as_mut_slice();
     let rect = SampleRect {
         x: 0,
@@ -591,9 +597,14 @@ pub fn select_region(
     let result = if state.cancelled {
         None
     } else {
-        state.selection.filter(|g| {
-            g.width as i32 >= MIN_SELECTION_PX && g.height as i32 >= MIN_SELECTION_PX
-        })
+        state
+            .selection
+            .filter(|g| g.width as i32 >= MIN_SELECTION_PX && g.height as i32 >= MIN_SELECTION_PX)
+            .or_else(|| {
+                state
+                    .press_output_idx
+                    .and_then(|i| state.surfaces.get(i).map(|s| s.logical_rect))
+            })
     };
 
     for s in state.surfaces.drain(..) {
@@ -822,6 +833,7 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                 ..
             } if button == BTN_LEFT => match btn_state {
                 WEnum::Value(wl_pointer::ButtonState::Pressed) => {
+                    state.press_output_idx = state.active_output_idx;
                     state.drag_start = Some(state.cursor_pos);
                     state.update_drag(qh);
                 }

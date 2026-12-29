@@ -1,6 +1,6 @@
 use crate::error::MilkError;
 use crate::model::color::ColorDesc;
-use crate::model::frame::CapturedOutput;
+use crate::model::frame::{BufferTransform, CapturedOutput};
 use crate::model::pixel::{Geometry, PixelFormat};
 use crate::wayland::color::query_output_color;
 use crate::wayland::shm::ShmBuffer;
@@ -34,6 +34,42 @@ pub struct OutputInfo {
     pub logical_h: u32,
     pub mode_w: u32,
     pub mode_h: u32,
+    pub phys_w_mm: i32,
+    pub phys_h_mm: i32,
+    pub output_scale: i32,
+}
+
+const DEFAULT_DPI_PPM: f64 = 96.0 / 0.0254; // 96 DPI in pixels per meter
+
+fn compute_ppm(
+    out: &OutputInfo,
+    upright_w: u32,
+    upright_h: u32,
+) -> Option<(u32, u32)> {
+    if out.phys_w_mm > 0 && out.phys_h_mm > 0 {
+        // wl_output::Geometry reports physical size in unrotated panel orientation.
+        let panel_swapped = out.mode_w > 0
+            && out.mode_h > 0
+            && (out.mode_w > out.mode_h) != (upright_w > upright_h)
+            && out.mode_w != out.mode_h;
+        let (pw_mm, ph_mm) = if panel_swapped {
+            (out.phys_h_mm, out.phys_w_mm)
+        } else {
+            (out.phys_w_mm, out.phys_h_mm)
+        };
+        let px_x = (upright_w as f64 / (pw_mm as f64 / 1000.0)).round();
+        let px_y = (upright_h as f64 / (ph_mm as f64 / 1000.0)).round();
+        if px_x >= 1.0 && px_y >= 1.0 && px_x <= u32::MAX as f64 && px_y <= u32::MAX as f64 {
+            return Some((px_x as u32, px_y as u32));
+        }
+    }
+    let scale = if out.logical_w > 0 {
+        (upright_w as f64 / out.logical_w as f64).max(1.0)
+    } else {
+        out.output_scale.max(1) as f64
+    };
+    let ppm = (scale * DEFAULT_DPI_PPM).round() as u32;
+    Some((ppm, ppm))
 }
 
 impl OutputInfo {
@@ -72,7 +108,7 @@ struct State {
     session_stopped: bool,
     frame_ready: bool,
     frame_failed: bool,
-    y_invert: bool,
+    transform: BufferTransform,
 }
 
 impl State {
@@ -92,7 +128,7 @@ impl State {
             session_stopped: false,
             frame_ready: false,
             frame_failed: false,
-            y_invert: false,
+            transform: BufferTransform::Normal,
         }
     }
 
@@ -104,7 +140,7 @@ impl State {
         self.session_stopped = false;
         self.frame_ready = false;
         self.frame_failed = false;
-        self.y_invert = false;
+        self.transform = BufferTransform::Normal;
     }
 }
 
@@ -135,6 +171,9 @@ impl Dispatch<WlRegistry, ()> for State {
                         logical_h: 0,
                         mode_w: 0,
                         mode_h: 0,
+                        phys_w_mm: 0,
+                        phys_h_mm: 0,
+                        output_scale: 1,
                     });
                 }
                 "wl_shm" => {
@@ -186,11 +225,22 @@ impl Dispatch<WlOutput, ()> for State {
         if let Some(entry) = state.outputs.iter_mut().find(|o| &o.wl_output == output) {
             match event {
                 wl_output::Event::Name { name } => entry.name = Some(name),
-                wl_output::Event::Geometry { x, y, .. } => {
+                wl_output::Event::Geometry {
+                    x,
+                    y,
+                    physical_width,
+                    physical_height,
+                    ..
+                } => {
                     if entry.logical_w == 0 {
                         entry.x = x;
                         entry.y = y;
                     }
+                    entry.phys_w_mm = physical_width;
+                    entry.phys_h_mm = physical_height;
+                }
+                wl_output::Event::Scale { factor } => {
+                    entry.output_scale = factor.max(1);
                 }
                 wl_output::Event::Mode {
                     flags,
@@ -369,13 +419,17 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
     ) {
         match event {
             ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
-                state.y_invert = matches!(
-                    transform,
-                    WEnum::Value(Transform::Flipped)
-                        | WEnum::Value(Transform::Flipped90)
-                        | WEnum::Value(Transform::Flipped180)
-                        | WEnum::Value(Transform::Flipped270)
-                );
+                state.transform = match transform {
+                    WEnum::Value(Transform::Normal) => BufferTransform::Normal,
+                    WEnum::Value(Transform::_90) => BufferTransform::Rot90,
+                    WEnum::Value(Transform::_180) => BufferTransform::Rot180,
+                    WEnum::Value(Transform::_270) => BufferTransform::Rot270,
+                    WEnum::Value(Transform::Flipped) => BufferTransform::Flipped,
+                    WEnum::Value(Transform::Flipped90) => BufferTransform::Flipped90,
+                    WEnum::Value(Transform::Flipped180) => BufferTransform::Flipped180,
+                    WEnum::Value(Transform::Flipped270) => BufferTransform::Flipped270,
+                    _ => BufferTransform::Normal,
+                };
             }
             ext_image_copy_capture_frame_v1::Event::Ready => {
                 state.frame_ready = true;
@@ -536,7 +590,7 @@ pub fn capture_outputs(
                 .map_err(|e| MilkError::CaptureFailed(e.to_string()))?;
         }
 
-        let y_invert = state.y_invert;
+        let transform = state.transform;
         let failed = state.frame_failed || state.session_stopped;
         frame.destroy();
         session.destroy();
@@ -548,14 +602,18 @@ pub fn capture_outputs(
             ));
         }
 
+        let (upright_w, upright_h) = transform.upright_size(width, height);
+        let ppm = compute_ppm(&out, upright_w, upright_h);
+
         captured.push(CapturedOutput {
             logical_rect: out.logical_rect(),
             width,
             height,
             stride,
             format: pixel_format,
-            y_invert,
+            transform,
             color,
+            ppm,
             shm: shm_buf,
         });
     }

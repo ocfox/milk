@@ -70,6 +70,7 @@ pub fn encode_jxl(buf: &PixelBuffer, config: &Config) -> Result<Vec<u8>, MilkErr
             height,
             channels,
             data,
+            ..
         } => {
             let mut encoder = encoder_builder()
                 .parallel_runner(&runner)
@@ -149,6 +150,7 @@ mod tests {
             jxl_speed: 1,
             jxl_lossy: false,
             jxl_quality: 1.0,
+            delay: 0.0,
             copy: false,
             stdout: false,
             verbose: false,

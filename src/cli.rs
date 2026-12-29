@@ -6,6 +6,8 @@ use argh::FromArgs;
 pub enum ImageFormat {
     Png,
     Jxl,
+    Jpeg,
+    Uhdr,
 }
 
 impl ImageFormat {
@@ -13,6 +15,7 @@ impl ImageFormat {
         match self {
             Self::Png => "image/png",
             Self::Jxl => "image/jxl",
+            Self::Jpeg | Self::Uhdr => "image/jpeg",
         }
     }
 
@@ -20,6 +23,8 @@ impl ImageFormat {
         match self {
             Self::Png => "PNG",
             Self::Jxl => "JXL",
+            Self::Jpeg => "JPEG",
+            Self::Uhdr => "UHDR",
         }
     }
 }
@@ -57,6 +62,7 @@ pub struct Config {
     pub jxl_speed: u32,
     pub jxl_lossy: bool,
     pub jxl_quality: f32,
+    pub delay: f64,
     pub copy: bool,
     pub stdout: bool,
     pub verbose: bool,
@@ -82,7 +88,7 @@ struct RawArgs {
     #[argh(option, short = 'o')]
     output: Option<String>,
 
-    /// output image type: "png" or "jxl" (default: inferred from extension, else png)
+    /// output image type: "png", "jxl", "jpg", or "uhdr" (default: inferred from extension, else png)
     #[argh(option, short = 't')]
     format: Option<String>,
 
@@ -109,6 +115,10 @@ struct RawArgs {
     /// butteraugli distance for lossy JXL (default: 1.0, lower = better)
     #[argh(option, default = "1.0")]
     jxl_quality: f32,
+
+    /// delay capture by N seconds (useful for menus and tooltips)
+    #[argh(option, default = "0.0")]
+    delay: f64,
 
     /// copy encoded image to Wayland clipboard via ext-data-control-v1 (runs in background)
     #[argh(switch, short = 'C')]
@@ -167,17 +177,38 @@ pub fn parse_config() -> Result<Option<Config>, MilkError> {
         .map(str::parse::<Geometry>)
         .transpose()?;
 
+    if parsed.delay < 0.0 || !parsed.delay.is_finite() {
+        return Err(MilkError::InvalidArgument(
+            "--delay must be a finite non-negative number".to_string(),
+        ));
+    }
+
     let format = match parsed.format.as_deref() {
         Some("png") => ImageFormat::Png,
         Some("jxl") => ImageFormat::Jxl,
+        Some("jpg") | Some("jpeg") => {
+            if parsed.hdr {
+                ImageFormat::Uhdr
+            } else {
+                ImageFormat::Jpeg
+            }
+        }
+        Some("uhdr") => ImageFormat::Uhdr,
         Some(other) => {
             return Err(MilkError::InvalidArgument(format!(
-                "unsupported format '{other}' (expected png or jxl)"
+                "unsupported format '{other}' (expected png, jxl, jpg, or uhdr)"
             )));
         }
         None => {
-            if parsed.target.as_deref().is_some_and(|p| p.ends_with(".jxl")) {
+            let target = parsed.target.as_deref().unwrap_or("");
+            if target.ends_with(".jxl") {
                 ImageFormat::Jxl
+            } else if target.ends_with(".jpg") || target.ends_with(".jpeg") {
+                if parsed.hdr {
+                    ImageFormat::Uhdr
+                } else {
+                    ImageFormat::Jpeg
+                }
             } else {
                 ImageFormat::Png
             }
@@ -198,6 +229,7 @@ pub fn parse_config() -> Result<Option<Config>, MilkError> {
         jxl_speed: parsed.jxl_speed,
         jxl_lossy: parsed.jxl_lossy,
         jxl_quality: parsed.jxl_quality,
+        delay: parsed.delay,
         copy: parsed.copy,
         stdout: parsed.stdout,
         verbose: parsed.verbose,
