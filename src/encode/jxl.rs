@@ -65,28 +65,30 @@ pub fn encode_jxl(buf: &PixelBuffer, config: &Config) -> Result<Vec<u8>, MilkErr
     let speed = map_speed(config.jxl_speed);
 
     match buf {
-        PixelBuffer::Rgba8 {
+        PixelBuffer::U8 {
             width,
             height,
+            channels,
             data,
         } => {
             let mut encoder = encoder_builder()
                 .parallel_runner(&runner)
-                .has_alpha(true)
+                .has_alpha(channels.has_alpha())
                 .speed(speed)
                 .lossless(lossless)
                 .quality(if lossless { 0.0 } else { config.jxl_quality })
                 .uses_original_profile(lossless)
                 .build()
                 .map_err(|e| MilkError::Encode(e.to_string()))?;
-            let frame = EncoderFrame::new(data).num_channels(4);
+            let frame = EncoderFrame::new(data).num_channels(channels.count() as u32);
             encoder
                 .encode_frame(&frame, *width, *height)
                 .map_err(|e| MilkError::Encode(e.to_string()))
         }
-        PixelBuffer::Rgba16 {
+        PixelBuffer::U16 {
             width,
             height,
+            channels,
             data,
             color,
             ..
@@ -100,7 +102,7 @@ pub fn encode_jxl(buf: &PixelBuffer, config: &Config) -> Result<Vec<u8>, MilkErr
             };
             let mut encoder = encoder_builder()
                 .parallel_runner(&runner)
-                .has_alpha(true)
+                .has_alpha(channels.has_alpha())
                 .speed(speed)
                 .lossless(lossless)
                 .quality(if lossless { 0.0 } else { config.jxl_quality })
@@ -113,12 +115,12 @@ pub fn encode_jxl(buf: &PixelBuffer, config: &Config) -> Result<Vec<u8>, MilkErr
                 .width(*width)
                 .height(*height)
                 .bits_per_sample(16)
-                .has_alpha(true)
+                .has_alpha(channels.has_alpha())
                 .build();
             let mut session = encoder
                 .session(&info)
                 .map_err(|e| MilkError::Encode(e.to_string()))?;
-            let frame = EncoderFrame::new(data).num_channels(4);
+            let frame = EncoderFrame::new(data).num_channels(channels.count() as u32);
             session
                 .add_frame(&frame)
                 .map_err(|e| MilkError::Encode(e.to_string()))?;
@@ -132,6 +134,7 @@ mod tests {
     use super::*;
     use crate::cli::{ImageFormat, ToneMapAlgo};
     use crate::model::color::ColorSource;
+    use crate::model::frame::Channels;
 
     fn test_config() -> Config {
         Config {
@@ -141,21 +144,22 @@ mod tests {
             output: None,
             format: ImageFormat::Jxl,
             hdr: false,
-            tonemap: ToneMapAlgo::Agx,
+            tonemap: ToneMapAlgo::Bt2390,
             png_level: 0,
             jxl_speed: 1,
             jxl_lossy: false,
             jxl_quality: 1.0,
             copy: false,
             stdout: false,
+            verbose: false,
             target: None,
         }
     }
 
     #[test]
     fn encodes_sdr_and_hdr16_jxl() {
-        let mut sdr = PixelBuffer::new_rgba8(4, 4);
-        if let PixelBuffer::Rgba8 { data, .. } = &mut sdr {
+        let mut sdr = PixelBuffer::new_u8(4, 4, Channels::Rgb);
+        if let PixelBuffer::U8 { data, .. } = &mut sdr {
             data.fill(200);
         }
         assert!(!encode_jxl(&sdr, &test_config()).unwrap().is_empty());
@@ -168,7 +172,7 @@ mod tests {
             reference_lum: 203.0,
             source: ColorSource::WaylandColorManager,
         };
-        let hdr = PixelBuffer::new_rgba16(4, 4, hdr_color);
+        let hdr = PixelBuffer::new_u16(4, 4, Channels::Rgb, hdr_color);
         assert!(!encode_jxl(&hdr, &test_config()).unwrap().is_empty());
     }
 }

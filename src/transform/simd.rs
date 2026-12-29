@@ -1,6 +1,7 @@
+use super::SampleRect;
 use crate::error::MilkError;
 use crate::model::color::TransferFunction;
-use crate::model::frame::{ContentLightLevel, RawFrame};
+use crate::model::frame::{Channels, ContentLightLevel, RawFrame};
 use crate::model::pixel::PixelFormat;
 use fearless_simd::{Level, Simd, SimdBase, SimdInterleaved, dispatch, u8x16};
 use rayon::prelude::*;
@@ -31,10 +32,10 @@ const fn scale_2_to_16(v: u32) -> u16 {
     (v * 21845) as u16
 }
 
-/// Safe runtime-dispatched SIMD 4-byte channel swizzle via `fearless_simd`.
+/// Safe runtime-dispatched SIMD 4-byte channel swizzle to tightly packed RGBA8.
 #[inline]
-fn swizzle_row_8bit<S: Simd>(simd: S, src: &[u8], dst: &mut [u8], format: PixelFormat) {
-    const STEP: usize = 64; // 16 RGBA pixels per vector group
+fn swizzle_row_8bit_rgba<S: Simd>(simd: S, src: &[u8], dst: &mut [u8], format: PixelFormat) {
+    const STEP: usize = 64;
     let opaque = u8x16::splat(simd, OPAQUE_U8);
 
     let mut i = 0;
@@ -70,20 +71,26 @@ fn swizzle_row_8bit<S: Simd>(simd: S, src: &[u8], dst: &mut [u8], format: PixelF
     }
 }
 
-/// Converts a cropped region of `raw` into tightly packed 8-bit RGBA.
-pub fn swizzle_to_rgba8(
+/// Converts a cropped region of `raw` into tightly packed 8-bit RGB or RGBA.
+pub fn swizzle_to_u8(
     raw: &RawFrame<'_>,
-    src_x: usize,
-    src_y_origin: usize,
-    width: usize,
-    height: usize,
+    rect: SampleRect,
+    channels: Channels,
     dst: &mut [u8],
 ) -> Result<(), MilkError> {
-    super::validate_frame_bounds(raw, src_x, src_y_origin, width, height)?;
-    let dst_row_bytes = width * 4;
+    super::validate_frame_bounds(raw, rect)?;
+    let SampleRect {
+        x: src_x,
+        y: src_y_origin,
+        width,
+        height,
+    } = rect;
+    let ch = channels.count();
+    let src_row_bytes = width * 4;
+    let dst_row_bytes = width * ch;
     if dst.len() < dst_row_bytes * height {
         return Err(MilkError::CaptureFailed(
-            "destination RGBA8 buffer too small".to_string(),
+            "destination U8 buffer too small".to_string(),
         ));
     }
 
@@ -104,42 +111,97 @@ pub fn swizzle_to_rgba8(
                 logical_y
             };
             let off = buf_y * stride + src_x * 4;
-            let src_row = &raw.data[off..off + dst_row_bytes];
+            let src_row = &raw.data[off..off + src_row_bytes];
 
-            if format == PixelFormat::Abgr8888 {
-                dst_row.copy_from_slice(src_row);
-            } else if !format.is_10bit() {
-                dispatch!(level, simd => swizzle_row_8bit(simd, src_row, dst_row, format));
-            } else {
-                let (src_px, _) = src_row.as_chunks::<4>();
-                let (dst_px, _) = dst_row.as_chunks_mut::<4>();
-                for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
-                    let px = u32::from_ne_bytes(*s);
-                    let ch0 = px & MASK_10BIT;
-                    let ch1 = (px >> 10) & MASK_10BIT;
-                    let ch2 = (px >> 20) & MASK_10BIT;
-                    let a = (px >> 30) & MASK_2BIT;
-                    *d = match format {
-                        PixelFormat::Xrgb2101010 => {
-                            [scale_10_to_8(ch2), scale_10_to_8(ch1), scale_10_to_8(ch0), OPAQUE_U8]
+            match channels {
+                Channels::Rgba => {
+                    if format == PixelFormat::Abgr8888 {
+                        dst_row.copy_from_slice(src_row);
+                    } else if !format.is_10bit() {
+                        dispatch!(level, simd => swizzle_row_8bit_rgba(simd, src_row, dst_row, format));
+                    } else {
+                        let (src_px, _) = src_row.as_chunks::<4>();
+                        let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+                        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                            let px = u32::from_ne_bytes(*s);
+                            let ch0 = px & MASK_10BIT;
+                            let ch1 = (px >> 10) & MASK_10BIT;
+                            let ch2 = (px >> 20) & MASK_10BIT;
+                            let a = (px >> 30) & MASK_2BIT;
+                            *d = match format {
+                                PixelFormat::Xrgb2101010 => [
+                                    scale_10_to_8(ch2),
+                                    scale_10_to_8(ch1),
+                                    scale_10_to_8(ch0),
+                                    OPAQUE_U8,
+                                ],
+                                PixelFormat::Argb2101010 => [
+                                    scale_10_to_8(ch2),
+                                    scale_10_to_8(ch1),
+                                    scale_10_to_8(ch0),
+                                    scale_2_to_8(a),
+                                ],
+                                PixelFormat::Xbgr2101010 => [
+                                    scale_10_to_8(ch0),
+                                    scale_10_to_8(ch1),
+                                    scale_10_to_8(ch2),
+                                    OPAQUE_U8,
+                                ],
+                                PixelFormat::Abgr2101010 => [
+                                    scale_10_to_8(ch0),
+                                    scale_10_to_8(ch1),
+                                    scale_10_to_8(ch2),
+                                    scale_2_to_8(a),
+                                ],
+                                _ => unreachable!(),
+                            };
                         }
-                        PixelFormat::Argb2101010 => [
-                            scale_10_to_8(ch2),
-                            scale_10_to_8(ch1),
-                            scale_10_to_8(ch0),
-                            scale_2_to_8(a),
-                        ],
-                        PixelFormat::Xbgr2101010 => {
-                            [scale_10_to_8(ch0), scale_10_to_8(ch1), scale_10_to_8(ch2), OPAQUE_U8]
+                    }
+                }
+                Channels::Rgb => {
+                    let (src_px, _) = src_row.as_chunks::<4>();
+                    let (dst_px, _) = dst_row.as_chunks_mut::<3>();
+                    if !format.is_10bit() {
+                        match format {
+                            PixelFormat::Xrgb8888 | PixelFormat::Argb8888 => {
+                                for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                                    *d = [s[2], s[1], s[0]];
+                                }
+                            }
+                            PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => {
+                                for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                                    *d = [s[0], s[1], s[2]];
+                                }
+                            }
+                            PixelFormat::Rgba8888 => {
+                                for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                                    *d = [s[3], s[2], s[1]];
+                                }
+                            }
+                            PixelFormat::Bgra8888 => {
+                                for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                                    *d = [s[1], s[2], s[3]];
+                                }
+                            }
+                            _ => unreachable!(),
                         }
-                        PixelFormat::Abgr2101010 => [
-                            scale_10_to_8(ch0),
-                            scale_10_to_8(ch1),
-                            scale_10_to_8(ch2),
-                            scale_2_to_8(a),
-                        ],
-                        _ => unreachable!(),
-                    };
+                    } else {
+                        for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                            let px = u32::from_ne_bytes(*s);
+                            let ch0 = px & MASK_10BIT;
+                            let ch1 = (px >> 10) & MASK_10BIT;
+                            let ch2 = (px >> 20) & MASK_10BIT;
+                            *d = match format {
+                                PixelFormat::Xrgb2101010 | PixelFormat::Argb2101010 => {
+                                    [scale_10_to_8(ch2), scale_10_to_8(ch1), scale_10_to_8(ch0)]
+                                }
+                                PixelFormat::Xbgr2101010 | PixelFormat::Abgr2101010 => {
+                                    [scale_10_to_8(ch0), scale_10_to_8(ch1), scale_10_to_8(ch2)]
+                                }
+                                _ => unreachable!(),
+                            };
+                        }
+                    }
                 }
             }
         });
@@ -147,21 +209,26 @@ pub fn swizzle_to_rgba8(
     Ok(())
 }
 
-/// Losslessly expands a 10-bit packed frame region to 16-bit RGBA (`[0, 65535]`)
+/// Losslessly expands a 10-bit packed frame region to 16-bit RGB or RGBA (`[0, 65535]`)
 /// and computes exact per-frame CEA-861.3 `MaxCLL` / `MaxFALL` in cd/m².
-pub fn unpack_10bit_to_rgba16(
+pub fn unpack_10bit_to_u16(
     raw: &RawFrame<'_>,
-    src_x: usize,
-    src_y_origin: usize,
-    width: usize,
-    height: usize,
+    rect: SampleRect,
+    channels: Channels,
     dst: &mut [u16],
 ) -> Result<Option<ContentLightLevel>, MilkError> {
-    super::validate_frame_bounds(raw, src_x, src_y_origin, width, height)?;
-    let dst_row_samples = width * 4;
+    super::validate_frame_bounds(raw, rect)?;
+    let SampleRect {
+        x: src_x,
+        y: src_y_origin,
+        width,
+        height,
+    } = rect;
+    let ch = channels.count();
+    let dst_row_samples = width * ch;
     if dst.len() < dst_row_samples * height {
         return Err(MilkError::CaptureFailed(
-            "destination RGBA16 buffer too small".to_string(),
+            "destination U16 buffer too small".to_string(),
         ));
     }
 
@@ -186,11 +253,10 @@ pub fn unpack_10bit_to_rgba16(
             let off = buf_y * stride + src_x * 4;
             let src_row = &raw.data[off..off + width * 4];
             let (src_px, _) = src_row.as_chunks::<4>();
-            let (dst_px, _) = dst_row.as_chunks_mut::<4>();
 
             let mut row_max = 0.0f64;
             let mut row_sum = 0.0f64;
-            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+            for (idx, s) in src_px.iter().enumerate() {
                 let px = u32::from_ne_bytes(*s);
                 let ch0 = px & MASK_10BIT;
                 let ch1 = (px >> 10) & MASK_10BIT;
@@ -203,14 +269,14 @@ pub fn unpack_10bit_to_rgba16(
                     PixelFormat::Abgr2101010 => (ch0, ch1, ch2, scale_2_to_16(a)),
                     _ => (0, 0, 0, OPAQUE_U16),
                 };
-                *d = [
-                    scale_10_to_16(r10),
-                    scale_10_to_16(g10),
-                    scale_10_to_16(b10),
-                    a16,
-                ];
-                let peak_code = r10.max(g10).max(b10) as usize;
-                let lum = lum_lut[peak_code];
+                let base = idx * ch;
+                dst_row[base] = scale_10_to_16(r10);
+                dst_row[base + 1] = scale_10_to_16(g10);
+                dst_row[base + 2] = scale_10_to_16(b10);
+                if channels == Channels::Rgba {
+                    dst_row[base + 3] = a16;
+                }
+                let lum = lum_lut[r10.max(g10).max(b10) as usize];
                 if lum > row_max {
                     row_max = lum;
                 }
@@ -241,7 +307,6 @@ mod tests {
 
     #[test]
     fn simd_swizzle_matches_all_8bit_formats_including_tail() {
-        // 37 pixels exercises both SIMD body and scalar tail across SSE/AVX2 widths.
         let n = 37usize;
         let mut src = Vec::with_capacity(n * 4);
         for i in 0..n {
@@ -256,21 +321,28 @@ mod tests {
             y_invert: false,
             color: ColorDesc::default(),
         };
-        let mut dst = vec![0u8; n * 4];
-        swizzle_to_rgba8(&raw, 0, 0, n, 1, &mut dst).unwrap();
+        let rect = SampleRect {
+            x: 0,
+            y: 0,
+            width: n,
+            height: 1,
+        };
+        let mut dst_rgba = vec![0u8; n * 4];
+        swizzle_to_u8(&raw, rect, Channels::Rgba, &mut dst_rgba).unwrap();
+        let mut dst_rgb = vec![0u8; n * 3];
+        swizzle_to_u8(&raw, rect, Channels::Rgb, &mut dst_rgb).unwrap();
         for i in 0..n {
             let s = &src[i * 4..i * 4 + 4];
-            let d = &dst[i * 4..i * 4 + 4];
-            assert_eq!(d, &[s[2], s[1], s[0], 255]);
+            assert_eq!(&dst_rgba[i * 4..i * 4 + 4], &[s[2], s[1], s[0], 255]);
+            assert_eq!(&dst_rgb[i * 3..i * 3 + 3], &[s[2], s[1], s[0]]);
         }
     }
 
     #[test]
     fn crop_and_y_invert_select_exact_pixel() {
-        // 2x2 image stored bottom-up (row 0 in buffer is bottom row)
         let src = [
-            10, 20, 30, 0, 40, 50, 60, 0, // buffer row 0 (logical y=1)
-            70, 80, 90, 0, 100, 110, 120, 0, // buffer row 1 (logical y=0)
+            10, 20, 30, 0, 40, 50, 60, 0,
+            70, 80, 90, 0, 100, 110, 120, 0,
         ];
         let raw = RawFrame {
             data: &src,
@@ -281,9 +353,19 @@ mod tests {
             y_invert: true,
             color: ColorDesc::default(),
         };
-        let mut dst = [0u8; 4];
-        swizzle_to_rgba8(&raw, 1, 0, 1, 1, &mut dst).unwrap();
-        // Logical (1,0) -> buffer row 1, col 1 -> BGR(100,110,120) -> RGBA(120,110,100,255)
-        assert_eq!(dst, [120, 110, 100, 255]);
+        let mut dst = [0u8; 3];
+        swizzle_to_u8(
+            &raw,
+            SampleRect {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            Channels::Rgb,
+            &mut dst,
+        )
+        .unwrap();
+        assert_eq!(dst, [120, 110, 100]);
     }
 }

@@ -1,7 +1,8 @@
+use super::SampleRect;
 use crate::cli::ToneMapAlgo;
 use crate::error::MilkError;
 use crate::model::color::{Primaries, TransferFunction};
-use crate::model::frame::RawFrame;
+use crate::model::frame::{Channels, RawFrame};
 use crate::model::pixel::PixelFormat;
 use rayon::prelude::*;
 
@@ -100,7 +101,7 @@ fn rgb_to_xyz(primaries: [(f64, f64); 3], white: (f64, f64)) -> Mat3 {
     m
 }
 
-fn primaries_to_srgb_matrix(primaries: Primaries) -> Option<Mat3> {
+pub fn primaries_to_srgb_matrix(primaries: Primaries) -> Option<Mat3> {
     let src_xy = match primaries {
         Primaries::Bt2020 => BT2020_XY,
         Primaries::DisplayP3 => P3_XY,
@@ -126,7 +127,7 @@ fn luminance_to_pq(lum: f64) -> f64 {
 }
 
 #[inline]
-fn hlg_to_linear(e: f64) -> f64 {
+pub fn hlg_to_linear(e: f64) -> f64 {
     if e <= 0.5 {
         (e * e) / 3.0
     } else {
@@ -162,7 +163,7 @@ pub fn build_10bit_luminance_lut(tf: TransferFunction, peak_lum: f64) -> [f64; D
 
 /// Full ITU-R BT.2390-9 EETF in PQ space including mastering black-level lift (`b * (1 - E2)^4`).
 #[inline]
-fn bt2390_eetf(
+pub fn bt2390_eetf(
     linear_rel: f64,
     ref_lum: f64,
     src_min: f64,
@@ -265,20 +266,26 @@ fn build_bt2390_lut(ref_lum: f64, src_min: f64, src_peak: f64) -> ([u8; BT2390_L
     (lut, max_linear.sqrt())
 }
 
-pub fn tonemap_to_rgba8(
+pub fn tonemap_to_u8(
     raw: &RawFrame<'_>,
-    src_x: usize,
-    src_y_origin: usize,
-    width: usize,
-    height: usize,
+    rect: SampleRect,
+    channels: Channels,
     dst: &mut [u8],
     algo: ToneMapAlgo,
 ) -> Result<(), MilkError> {
-    super::validate_frame_bounds(raw, src_x, src_y_origin, width, height)?;
-    let dst_row_bytes = width * 4;
+    super::validate_frame_bounds(raw, rect)?;
+    let SampleRect {
+        x: src_x,
+        y: src_y_origin,
+        width,
+        height,
+    } = rect;
+    let ch = channels.count();
+    let src_row_bytes = width * 4;
+    let dst_row_bytes = width * ch;
     if dst.len() < dst_row_bytes * height {
         return Err(MilkError::CaptureFailed(
-            "destination RGBA8 buffer too small".to_string(),
+            "destination U8 buffer too small".to_string(),
         ));
     }
 
@@ -318,11 +325,11 @@ pub fn tonemap_to_rgba8(
                 logical_y
             };
             let off = buf_y * stride + src_x * 4;
-            let src_row = &raw.data[off..off + dst_row_bytes];
+            let src_row = &raw.data[off..off + src_row_bytes];
             let (src_px, _) = src_row.as_chunks::<4>();
-            let (dst_px, _) = dst_row.as_chunks_mut::<4>();
 
-            for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+            for (idx, s) in src_px.iter().enumerate() {
+                let d = &mut dst_row[idx * ch..(idx + 1) * ch];
                 let mut rgb = if is_10bit {
                     let px = u32::from_ne_bytes(*s);
                     let (r_i, g_i, b_i) = if is_xbgr {
@@ -382,7 +389,9 @@ pub fn tonemap_to_rgba8(
                         }
                     }
                 }
-                d[3] = OPAQUE_U8;
+                if channels == Channels::Rgba {
+                    d[3] = OPAQUE_U8;
+                }
             }
         });
 

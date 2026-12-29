@@ -1,8 +1,8 @@
 use crate::cli::ToneMapAlgo;
 use crate::error::MilkError;
-use crate::model::frame::CapturedOutput;
+use crate::model::frame::{CapturedOutput, Channels};
 use crate::model::pixel::{Geometry, PixelFormat};
-use crate::transform::{simd, tonemap};
+use crate::transform::{SampleRect, simd, tonemap};
 use crate::wayland::shm::ShmBuffer;
 use rayon::prelude::*;
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -325,10 +325,16 @@ fn build_preview_buffer(
     let w = cap.width as usize;
     let h = cap.height as usize;
     let dst = frame_buf.as_mut_slice();
+    let rect = SampleRect {
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+    };
     if raw.color.is_hdr() {
-        tonemap::tonemap_to_rgba8(&raw, 0, 0, w, h, dst, algo)?;
+        tonemap::tonemap_to_u8(&raw, rect, Channels::Rgba, dst, algo)?;
     } else {
-        simd::swizzle_to_rgba8(&raw, 0, 0, w, h, dst)?;
+        simd::swizzle_to_u8(&raw, rect, Channels::Rgba, dst)?;
     }
     let row_bytes = w * 4;
     dst[..row_bytes * h]

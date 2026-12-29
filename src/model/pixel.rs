@@ -57,24 +57,40 @@ impl PixelFormat {
         )
     }
 
+    /// Returns `true` only when the source format actually carries an alpha channel.
+    /// `Xrgb*` / `Xbgr*` formats have padding bytes, not alpha.
+    #[inline]
+    pub fn has_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::Argb8888
+                | Self::Abgr8888
+                | Self::Rgba8888
+                | Self::Bgra8888
+                | Self::Argb2101010
+                | Self::Abgr2101010
+        )
+    }
+
     /// Lower score is preferred when negotiating SHM formats.
-    /// When `prefer_10bit` is true, 10-bit packed formats beat 8-bit formats.
+    /// Desktop outputs are opaque, so `X*` formats beat `A*` formats (emitting
+    /// strict 3-channel RGB and enabling zero-copy `Xrgb8888` overlay preview).
     pub fn priority(self, prefer_10bit: bool) -> Option<u8> {
         match (self, prefer_10bit) {
-            (Self::Abgr2101010, true) => Some(0),
-            (Self::Xbgr2101010, true) => Some(1),
-            (Self::Argb2101010, true) => Some(2),
-            (Self::Xrgb2101010, true) => Some(3),
-            (Self::Abgr8888, _) => Some(10),
+            (Self::Xbgr2101010, true) => Some(0),
+            (Self::Xrgb2101010, true) => Some(1),
+            (Self::Abgr2101010, true) => Some(2),
+            (Self::Argb2101010, true) => Some(3),
+            (Self::Xrgb8888, _) => Some(10),
             (Self::Xbgr8888, _) => Some(11),
-            (Self::Argb8888, _) => Some(12),
-            (Self::Xrgb8888, _) => Some(13),
+            (Self::Abgr8888, _) => Some(12),
+            (Self::Argb8888, _) => Some(13),
             (Self::Rgba8888, _) => Some(14),
             (Self::Bgra8888, _) => Some(15),
-            (Self::Abgr2101010, false) => Some(20),
-            (Self::Xbgr2101010, false) => Some(21),
-            (Self::Argb2101010, false) => Some(22),
-            (Self::Xrgb2101010, false) => Some(23),
+            (Self::Xbgr2101010, false) => Some(20),
+            (Self::Xrgb2101010, false) => Some(21),
+            (Self::Abgr2101010, false) => Some(22),
+            (Self::Argb2101010, false) => Some(23),
             (Self::Unsupported(_), _) => None,
         }
     }

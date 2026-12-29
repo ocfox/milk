@@ -33,7 +33,7 @@ fn run() -> Result<(), MilkError> {
     let geometry = if config.select {
         match wayland::overlay::select_region(&outputs, config.tonemap)? {
             Some(rect) => Some(rect),
-            None => return Ok(()),
+            None => return Err(MilkError::Cancelled),
         }
     } else {
         config.geometry
@@ -55,28 +55,46 @@ fn run() -> Result<(), MilkError> {
 
     if let Some(ref target) = config.target {
         output::save_to_file(target, &encoded)?;
-        eprintln!(
-            "milk: saved {w}x{h} {} ({:.2} MB) to '{target}' in {total_ms:.1}ms (cap: {cap_ms:.1}ms, xform: {xform_ms:.1}ms, enc: {enc_ms:.1}ms)",
-            config.format.name(),
-            encoded.len() as f64 / BYTES_PER_MIB,
-        );
+        if config.verbose {
+            eprintln!(
+                "milk: saved {w}x{h} {} ({:.2} MB) to '{target}' in {total_ms:.1}ms (cap: {cap_ms:.1}ms, xform: {xform_ms:.1}ms, enc: {enc_ms:.1}ms)",
+                config.format.name(),
+                encoded.len() as f64 / BYTES_PER_MIB,
+            );
+        }
     }
 
     if config.copy {
-        eprintln!(
-            "milk: serving {w}x{h} {} ({:.2} MB) on clipboard (total: {total_ms:.1}ms)",
-            config.format.name(),
-            encoded.len() as f64 / BYTES_PER_MIB,
-        );
-        wayland::clipboard::copy_to_clipboard(encoded, config.format.mime_type())?;
+        if config.verbose {
+            eprintln!(
+                "milk: copied {w}x{h} {} ({:.2} MB) to clipboard (total: {total_ms:.1}ms)",
+                config.format.name(),
+                encoded.len() as f64 / BYTES_PER_MIB,
+            );
+        }
+        wayland::clipboard::spawn_clipboard_server(&encoded, config.format.mime_type())?;
     }
 
     Ok(())
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some(wayland::clipboard::SERVE_FLAG) {
+        let Some(mime) = args.next() else {
+            std::process::exit(1);
+        };
+        if let Err(err) = wayland::clipboard::serve_from_stdin(&mime) {
+            eprintln!("milk error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Err(err) = run() {
-        eprintln!("milk error: {err}");
+        if !matches!(err, MilkError::Cancelled) {
+            eprintln!("milk error: {err}");
+        }
         std::process::exit(1);
     }
 }

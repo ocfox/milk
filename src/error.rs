@@ -15,6 +15,7 @@ pub enum MilkError {
     Encode(String),
     Clipboard(String),
     NoOutputSpecified,
+    Cancelled,
 }
 
 impl fmt::Display for MilkError {
@@ -34,6 +35,7 @@ impl fmt::Display for MilkError {
             Self::NoOutputSpecified => {
                 write!(f, "no output specified (pass a path, '-', '--stdout', or '--copy')")
             }
+            Self::Cancelled => write!(f, "selection cancelled"),
         }
     }
 }

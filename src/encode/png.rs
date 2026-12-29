@@ -65,7 +65,6 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
     let mut out = Vec::with_capacity((width as usize * height as usize).min(16 * 1024 * 1024));
     {
         let mut encoder = Encoder::new(&mut out, width, height);
-        encoder.set_color(ColorType::Rgba);
         encoder.set_filter(Filter::Sub);
 
         match level {
@@ -75,7 +74,12 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
         }
 
         match buf {
-            PixelBuffer::Rgba8 { data, .. } => {
+            PixelBuffer::U8 { channels, data, .. } => {
+                encoder.set_color(if channels.has_alpha() {
+                    ColorType::Rgba
+                } else {
+                    ColorType::Rgb
+                });
                 encoder.set_depth(BitDepth::Eight);
                 encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
                 let mut writer = encoder
@@ -89,9 +93,18 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
                     .write_image_data(data)
                     .map_err(|e| MilkError::Encode(e.to_string()))?;
             }
-            PixelBuffer::Rgba16 {
-                data, color, clli, ..
+            PixelBuffer::U16 {
+                channels,
+                data,
+                color,
+                clli,
+                ..
             } => {
+                encoder.set_color(if channels.has_alpha() {
+                    ColorType::Rgba
+                } else {
+                    ColorType::Rgb
+                });
                 encoder.set_depth(BitDepth::Sixteen);
                 let mut writer = encoder
                     .write_header()
@@ -115,15 +128,18 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
 mod tests {
     use super::*;
     use crate::model::color::{ColorSource, Primaries, TransferFunction};
+    use crate::model::frame::Channels;
 
     #[test]
     fn writes_valid_sdr_png() {
-        let mut buf = PixelBuffer::new_rgba8(2, 2);
-        if let PixelBuffer::Rgba8 { data, .. } = &mut buf {
+        let mut buf = PixelBuffer::new_u8(2, 2, Channels::Rgb);
+        if let PixelBuffer::U8 { data, .. } = &mut buf {
             data.fill(180);
         }
         let bytes = encode_png(&buf, 0).unwrap();
         assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        // IHDR color type byte at offset 25 should be 2 (RGB, no alpha).
+        assert_eq!(bytes[25], 2);
     }
 
     #[test]
@@ -136,14 +152,15 @@ mod tests {
             reference_lum: 203.0,
             source: ColorSource::WaylandColorManager,
         };
-        let mut buf = PixelBuffer::new_rgba16(2, 2, color);
-        if let PixelBuffer::Rgba16 { clli, .. } = &mut buf {
+        let mut buf = PixelBuffer::new_u16(2, 2, Channels::Rgb, color);
+        if let PixelBuffer::U16 { clli, .. } = &mut buf {
             *clli = Some(ContentLightLevel {
                 max_cll: 513.0,
                 max_fall: 299.0,
             });
         }
         let bytes = encode_png(&buf, 0).unwrap();
+        assert_eq!(bytes[25], 2); // RGB, no alpha
         assert!(bytes.windows(4).any(|w| w == b"cICP"));
         assert!(bytes.windows(4).any(|w| w == b"mDCV"));
         assert!(bytes.windows(4).any(|w| w == b"cLLI"));

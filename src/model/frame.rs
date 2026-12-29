@@ -48,16 +48,40 @@ pub struct ContentLightLevel {
     pub max_fall: f64,
 }
 
-/// Tightly packed RGBA output buffer ready for encoding.
+/// Channel layout for tightly packed output buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channels {
+    Rgb,
+    Rgba,
+}
+
+impl Channels {
+    #[inline]
+    pub fn count(self) -> usize {
+        match self {
+            Self::Rgb => 3,
+            Self::Rgba => 4,
+        }
+    }
+
+    #[inline]
+    pub fn has_alpha(self) -> bool {
+        matches!(self, Self::Rgba)
+    }
+}
+
+/// Tightly packed RGB or RGBA output buffer ready for encoding.
 pub enum PixelBuffer {
-    Rgba8 {
+    U8 {
         width: u32,
         height: u32,
+        channels: Channels,
         data: Vec<u8>,
     },
-    Rgba16 {
+    U16 {
         width: u32,
         height: u32,
+        channels: Channels,
         data: Vec<u16>,
         color: ColorDesc,
         clli: Option<ContentLightLevel>,
@@ -65,26 +89,28 @@ pub enum PixelBuffer {
 }
 
 impl PixelBuffer {
-    pub fn new_rgba8(width: u32, height: u32) -> Self {
+    pub fn new_u8(width: u32, height: u32, channels: Channels) -> Self {
         let len = (width as usize)
             .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .expect("Rgba8 buffer size overflow");
-        Self::Rgba8 {
+            .and_then(|n| n.checked_mul(channels.count()))
+            .expect("U8 buffer size overflow");
+        Self::U8 {
             width,
             height,
+            channels,
             data: vec![0u8; len],
         }
     }
 
-    pub fn new_rgba16(width: u32, height: u32, color: ColorDesc) -> Self {
+    pub fn new_u16(width: u32, height: u32, channels: Channels, color: ColorDesc) -> Self {
         let len = (width as usize)
             .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .expect("Rgba16 buffer size overflow");
-        Self::Rgba16 {
+            .and_then(|n| n.checked_mul(channels.count()))
+            .expect("U16 buffer size overflow");
+        Self::U16 {
             width,
             height,
+            channels,
             data: vec![0u16; len],
             color,
             clli: None,
@@ -93,9 +119,7 @@ impl PixelBuffer {
 
     pub fn dimensions(&self) -> (u32, u32) {
         match self {
-            Self::Rgba8 { width, height, .. } | Self::Rgba16 { width, height, .. } => {
-                (*width, *height)
-            }
+            Self::U8 { width, height, .. } | Self::U16 { width, height, .. } => (*width, *height),
         }
     }
 }

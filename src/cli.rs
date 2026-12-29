@@ -59,6 +59,7 @@ pub struct Config {
     pub jxl_quality: f32,
     pub copy: bool,
     pub stdout: bool,
+    pub verbose: bool,
     pub target: Option<String>,
 }
 
@@ -70,7 +71,7 @@ struct RawArgs {
     cursor: bool,
 
     /// interactive freeze-frame region selector (built-in zwlr_layer_shell_v1 overlay)
-    #[argh(switch)]
+    #[argh(switch, short = 's')]
     select: bool,
 
     /// capture a specific geometry (e.g. "X,Y WxH" from slurp)
@@ -109,13 +110,17 @@ struct RawArgs {
     #[argh(option, default = "1.0")]
     jxl_quality: f32,
 
-    /// copy encoded image to Wayland clipboard via ext-data-control-v1
-    #[argh(switch)]
+    /// copy encoded image to Wayland clipboard via ext-data-control-v1 (runs in background)
+    #[argh(switch, short = 'C')]
     copy: bool,
 
     /// write raw image bytes directly to stdout
     #[argh(switch, long = "stdout")]
     stdout: bool,
+
+    /// print capture/transform/encode timings to stderr
+    #[argh(switch, short = 'v')]
+    verbose: bool,
 
     /// output file path (or '-' for stdout)
     #[argh(positional)]
@@ -148,6 +153,12 @@ pub fn parse_config() -> Result<Option<Config>, MilkError> {
 
     if parsed.target.is_none() && !parsed.stdout && !parsed.copy {
         return Err(MilkError::NoOutputSpecified);
+    }
+
+    if parsed.select && parsed.geometry.is_some() {
+        return Err(MilkError::InvalidArgument(
+            "--select (-s) and --geometry (-g) are mutually exclusive".to_string(),
+        ));
     }
 
     let geometry = parsed
@@ -189,6 +200,7 @@ pub fn parse_config() -> Result<Option<Config>, MilkError> {
         jxl_quality: parsed.jxl_quality,
         copy: parsed.copy,
         stdout: parsed.stdout,
+        verbose: parsed.verbose,
         target: parsed.target,
     }))
 }

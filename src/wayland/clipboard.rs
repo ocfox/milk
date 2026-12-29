@@ -1,6 +1,7 @@
 use crate::error::MilkError;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::process::{Command, Stdio};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
@@ -143,6 +144,40 @@ impl Dispatch<ExtDataControlSourceV1, ()> for ClipboardState {
             _ => {}
         }
     }
+}
+
+/// Hidden flag used internally to re-exec a single-threaded clipboard owner process
+/// without calling `fork()` after `rayon`'s thread pool has been initialized.
+pub const SERVE_FLAG: &str = "--serve-clipboard";
+
+/// Spawns a detached background child (`re-exec` of the current binary) that owns
+/// the Wayland clipboard selection until another selection replaces it.
+pub fn spawn_clipboard_server(payload: &[u8], mime: &str) -> Result<(), MilkError> {
+    let exe = std::env::current_exe().map_err(|e| MilkError::Clipboard(e.to_string()))?;
+    let mut child = Command::new(exe)
+        .arg(SERVE_FLAG)
+        .arg(mime)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| MilkError::Clipboard(e.to_string()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(payload)
+            .map_err(|e| MilkError::Clipboard(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Reads payload bytes from stdin and serves them until `Cancelled`.
+pub fn serve_from_stdin(mime: &str) -> Result<(), MilkError> {
+    let mut payload = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut payload)
+        .map_err(|e| MilkError::Clipboard(e.to_string()))?;
+    copy_to_clipboard(payload, mime)
 }
 
 /// Serves `payload` on the Wayland clipboard via `ext-data-control-v1`
