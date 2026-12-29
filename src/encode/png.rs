@@ -1,6 +1,6 @@
 use crate::error::MilkError;
 use crate::model::color::ColorDesc;
-use crate::model::frame::PixelBuffer;
+use crate::model::frame::{ContentLightLevel, PixelBuffer};
 use png::chunk::ChunkType;
 use png::{BitDepth, ColorType, Compression, DeflateCompression, Encoder, Filter};
 
@@ -11,6 +11,7 @@ const CHUNK_CLLI: ChunkType = ChunkType(*b"cLLI");
 fn write_hdr_chunks<W: std::io::Write>(
     writer: &mut png::Writer<W>,
     color: &ColorDesc,
+    clli: Option<ContentLightLevel>,
 ) -> Result<(), MilkError> {
     // PNG 3.0 cICP chunk (4 bytes): primaries, transfer, matrix (0=RGB), full_range (1)
     let cicp = [color.primaries.cicp(), color.transfer.cicp(), 0u8, 1u8];
@@ -18,13 +19,13 @@ fn write_hdr_chunks<W: std::io::Write>(
         .write_chunk(CHUNK_CICP, &cicp)
         .map_err(|e| MilkError::Encode(e.to_string()))?;
 
-    // PNG 3.0 mDCV chunk (24 bytes): BT.2020 chromaticities (0.00002 units) + max/min lum (0.0001 cd/m²)
-    let (gx, gy, bx, by, rx, ry) = match color.primaries {
-        crate::model::color::Primaries::Bt2020 => (8500u16, 39850u16, 6550u16, 2300u16, 35400u16, 14600u16),
-        crate::model::color::Primaries::DisplayP3 => (13250, 34500, 7500, 3000, 34000, 16000),
-        _ => (15000, 30000, 7500, 3000, 32000, 16500),
+    // PNG 3.0 mDCV chunk (24 bytes): standard chromaticities (0.00002 units) + max/min lum (0.0001 cd/m²)
+    let (rx, ry, gx, gy, bx, by) = match color.primaries {
+        crate::model::color::Primaries::Bt2020 => (35400u16, 14600u16, 8500u16, 39850u16, 6550u16, 2300u16),
+        crate::model::color::Primaries::DisplayP3 => (34000, 16000, 13250, 34500, 7500, 3000),
+        _ => (32000, 16500, 15000, 30000, 7500, 3000),
     };
-    let (wx, wy) = (15635u16, 16450u16); // D65
+    let (wx, wy) = (15635u16, 16450u16); // CIE D65
     let max_lum = (color.effective_max_lum() * 10000.0).round() as u32;
     let min_lum = (color.min_lum.max(0.0) * 10000.0).round() as u32;
 
@@ -43,12 +44,17 @@ fn write_hdr_chunks<W: std::io::Write>(
         .write_chunk(CHUNK_MDCV, &mdcv)
         .map_err(|e| MilkError::Encode(e.to_string()))?;
 
-    // PNG 3.0 cLLI chunk (8 bytes): MaxCLL, MaxFALL (0 = unknown) in 0.0001 cd/m²
-    let mut clli = [0u8; 8];
-    clli[0..4].copy_from_slice(&max_lum.to_be_bytes());
-    writer
-        .write_chunk(CHUNK_CLLI, &clli)
-        .map_err(|e| MilkError::Encode(e.to_string()))?;
+    // PNG 3.0 cLLI chunk (8 bytes): real measured MaxCLL and MaxFALL (0.0001 cd/m²).
+    if let Some(level) = clli {
+        let cll = (level.max_cll.max(0.0) * 10000.0).round() as u32;
+        let fall = (level.max_fall.max(0.0) * 10000.0).round() as u32;
+        let mut bytes = [0u8; 8];
+        bytes[0..4].copy_from_slice(&cll.to_be_bytes());
+        bytes[4..8].copy_from_slice(&fall.to_be_bytes());
+        writer
+            .write_chunk(CHUNK_CLLI, &bytes)
+            .map_err(|e| MilkError::Encode(e.to_string()))?;
+    }
 
     Ok(())
 }
@@ -71,19 +77,26 @@ pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
         match buf {
             PixelBuffer::Rgba8 { data, .. } => {
                 encoder.set_depth(BitDepth::Eight);
+                encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
                 let mut writer = encoder
                     .write_header()
+                    .map_err(|e| MilkError::Encode(e.to_string()))?;
+                // Tag IEC 61966-2-1 sRGB explicitly via PNG 3.0 cICP as well.
+                writer
+                    .write_chunk(CHUNK_CICP, &[1u8, 13u8, 0u8, 1u8])
                     .map_err(|e| MilkError::Encode(e.to_string()))?;
                 writer
                     .write_image_data(data)
                     .map_err(|e| MilkError::Encode(e.to_string()))?;
             }
-            PixelBuffer::Rgba16 { data, color, .. } => {
+            PixelBuffer::Rgba16 {
+                data, color, clli, ..
+            } => {
                 encoder.set_depth(BitDepth::Sixteen);
                 let mut writer = encoder
                     .write_header()
                     .map_err(|e| MilkError::Encode(e.to_string()))?;
-                write_hdr_chunks(&mut writer, color)?;
+                write_hdr_chunks(&mut writer, color, *clli)?;
                 // PNG 16-bit samples are big-endian.
                 let mut be = Vec::with_capacity(data.len() * 2);
                 for &sample in data {
@@ -123,10 +136,25 @@ mod tests {
             reference_lum: 203.0,
             source: ColorSource::WaylandColorManager,
         };
-        let buf = PixelBuffer::new_rgba16(2, 2, color);
+        let mut buf = PixelBuffer::new_rgba16(2, 2, color);
+        if let PixelBuffer::Rgba16 { clli, .. } = &mut buf {
+            *clli = Some(ContentLightLevel {
+                max_cll: 513.0,
+                max_fall: 299.0,
+            });
+        }
         let bytes = encode_png(&buf, 0).unwrap();
         assert!(bytes.windows(4).any(|w| w == b"cICP"));
         assert!(bytes.windows(4).any(|w| w == b"mDCV"));
         assert!(bytes.windows(4).any(|w| w == b"cLLI"));
+        let pos = bytes.windows(4).position(|w| w == b"cLLI").unwrap() + 4;
+        assert_eq!(
+            u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()),
+            5_130_000
+        );
+        assert_eq!(
+            u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()),
+            2_990_000
+        );
     }
 }

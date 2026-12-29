@@ -20,21 +20,34 @@ fn run() -> Result<(), MilkError> {
     let start = Instant::now();
     let outputs = wayland::capture::capture_outputs(
         config.output.as_deref(),
-        config.geometry,
+        if config.select {
+            None
+        } else {
+            config.geometry
+        },
         config.cursor,
         config.hdr,
     )?;
     let cap_ms = start.elapsed().as_secs_f64() * MS_PER_SEC;
 
+    let geometry = if config.select {
+        match wayland::overlay::select_region(&outputs, config.tonemap)? {
+            Some(rect) => Some(rect),
+            None => return Ok(()),
+        }
+    } else {
+        config.geometry
+    };
+
     let t_xform = Instant::now();
-    let pixels = transform::process_outputs(&outputs, config.geometry, config.hdr, config.tonemap)?;
+    let pixels = transform::process_outputs(&outputs, geometry, config.hdr, config.tonemap)?;
     let xform_ms = t_xform.elapsed().as_secs_f64() * MS_PER_SEC;
 
     let (w, h) = pixels.dimensions();
     let t_enc = Instant::now();
     let encoded = encode::encode(&pixels, &config)?;
     let enc_ms = t_enc.elapsed().as_secs_f64() * MS_PER_SEC;
-    let total_ms = start.elapsed().as_secs_f64() * MS_PER_SEC;
+    let total_ms = cap_ms + xform_ms + enc_ms;
 
     if config.stdout {
         output::write_to_stdout(&encoded)?;

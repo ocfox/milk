@@ -9,15 +9,6 @@ pub enum Primaries {
 }
 
 impl Primaries {
-    pub fn from_wp_named(val: u32) -> Self {
-        match val {
-            1 => Self::Srgb,
-            4 => Self::DisplayP3,
-            5 => Self::Bt2020,
-            other => Self::Unknown(other),
-        }
-    }
-
     /// ITU-T H.273 CICP colour primaries code point.
     pub fn cicp(self) -> u8 {
         match self {
@@ -43,18 +34,6 @@ pub enum TransferFunction {
 }
 
 impl TransferFunction {
-    pub fn from_wp_named(val: u32) -> Self {
-        match val {
-            1 => Self::Bt1886,
-            2 => Self::Gamma22,
-            7 => Self::ExtLinear,
-            9 => Self::Srgb,
-            11 => Self::St2084Pq,
-            12 => Self::Hlg,
-            other => Self::Unknown(other),
-        }
-    }
-
     /// ITU-T H.273 CICP transfer characteristics code point.
     pub fn cicp(self) -> u8 {
         match self {

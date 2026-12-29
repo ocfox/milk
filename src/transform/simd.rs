@@ -1,5 +1,6 @@
 use crate::error::MilkError;
-use crate::model::frame::RawFrame;
+use crate::model::color::TransferFunction;
+use crate::model::frame::{ContentLightLevel, RawFrame};
 use crate::model::pixel::PixelFormat;
 use fearless_simd::{Level, Simd, SimdBase, SimdInterleaved, dispatch, u8x16};
 use rayon::prelude::*;
@@ -146,7 +147,8 @@ pub fn swizzle_to_rgba8(
     Ok(())
 }
 
-/// Losslessly expands a 10-bit packed frame region to 16-bit RGBA (`[0, 65535]`).
+/// Losslessly expands a 10-bit packed frame region to 16-bit RGBA (`[0, 65535]`)
+/// and computes exact per-frame CEA-861.3 `MaxCLL` / `MaxFALL` in cd/m².
 pub fn unpack_10bit_to_rgba16(
     raw: &RawFrame<'_>,
     src_x: usize,
@@ -154,7 +156,7 @@ pub fn unpack_10bit_to_rgba16(
     width: usize,
     height: usize,
     dst: &mut [u16],
-) -> Result<(), MilkError> {
+) -> Result<Option<ContentLightLevel>, MilkError> {
     super::validate_frame_bounds(raw, src_x, src_y_origin, width, height)?;
     let dst_row_samples = width * 4;
     if dst.len() < dst_row_samples * height {
@@ -167,11 +169,14 @@ pub fn unpack_10bit_to_rgba16(
     let total_h = raw.height as usize;
     let y_invert = raw.y_invert;
     let format = raw.format;
+    let tf = raw.color.transfer;
+    let max_lum = raw.color.effective_max_lum();
+    let lum_lut = super::tonemap::build_10bit_luminance_lut(tf, max_lum);
 
-    dst[..dst_row_samples * height]
+    let (max_cll, sum_lum) = dst[..dst_row_samples * height]
         .par_chunks_exact_mut(dst_row_samples)
         .enumerate()
-        .for_each(|(y, dst_row)| {
+        .map(|(y, dst_row)| {
             let logical_y = src_y_origin + y;
             let buf_y = if y_invert {
                 total_h - 1 - logical_y
@@ -183,43 +188,50 @@ pub fn unpack_10bit_to_rgba16(
             let (src_px, _) = src_row.as_chunks::<4>();
             let (dst_px, _) = dst_row.as_chunks_mut::<4>();
 
+            let mut row_max = 0.0f64;
+            let mut row_sum = 0.0f64;
             for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
                 let px = u32::from_ne_bytes(*s);
                 let ch0 = px & MASK_10BIT;
                 let ch1 = (px >> 10) & MASK_10BIT;
                 let ch2 = (px >> 20) & MASK_10BIT;
                 let a = (px >> 30) & MASK_2BIT;
-                *d = match format {
-                    PixelFormat::Xrgb2101010 => [
-                        scale_10_to_16(ch2),
-                        scale_10_to_16(ch1),
-                        scale_10_to_16(ch0),
-                        OPAQUE_U16,
-                    ],
-                    PixelFormat::Argb2101010 => [
-                        scale_10_to_16(ch2),
-                        scale_10_to_16(ch1),
-                        scale_10_to_16(ch0),
-                        scale_2_to_16(a),
-                    ],
-                    PixelFormat::Xbgr2101010 => [
-                        scale_10_to_16(ch0),
-                        scale_10_to_16(ch1),
-                        scale_10_to_16(ch2),
-                        OPAQUE_U16,
-                    ],
-                    PixelFormat::Abgr2101010 => [
-                        scale_10_to_16(ch0),
-                        scale_10_to_16(ch1),
-                        scale_10_to_16(ch2),
-                        scale_2_to_16(a),
-                    ],
-                    _ => [0, 0, 0, OPAQUE_U16],
+                let (r10, g10, b10, a16) = match format {
+                    PixelFormat::Xrgb2101010 => (ch2, ch1, ch0, OPAQUE_U16),
+                    PixelFormat::Argb2101010 => (ch2, ch1, ch0, scale_2_to_16(a)),
+                    PixelFormat::Xbgr2101010 => (ch0, ch1, ch2, OPAQUE_U16),
+                    PixelFormat::Abgr2101010 => (ch0, ch1, ch2, scale_2_to_16(a)),
+                    _ => (0, 0, 0, OPAQUE_U16),
                 };
+                *d = [
+                    scale_10_to_16(r10),
+                    scale_10_to_16(g10),
+                    scale_10_to_16(b10),
+                    a16,
+                ];
+                let peak_code = r10.max(g10).max(b10) as usize;
+                let lum = lum_lut[peak_code];
+                if lum > row_max {
+                    row_max = lum;
+                }
+                row_sum += lum;
             }
-        });
+            (row_max, row_sum)
+        })
+        .reduce(
+            || (0.0f64, 0.0f64),
+            |(m1, s1), (m2, s2)| (m1.max(m2), s1 + s2),
+        );
 
-    Ok(())
+    let pixel_count = (width * height) as f64;
+    if matches!(tf, TransferFunction::St2084Pq | TransferFunction::Hlg) && pixel_count > 0.0 {
+        Ok(Some(ContentLightLevel {
+            max_cll,
+            max_fall: sum_lum / pixel_count,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

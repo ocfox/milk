@@ -556,7 +556,7 @@ pub fn capture_outputs(
             format: pixel_format,
             y_invert,
             color,
-            pixels: shm_buf.as_slice().to_vec(),
+            shm: shm_buf,
         });
     }
 

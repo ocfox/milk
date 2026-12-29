@@ -72,8 +72,8 @@ pub fn process_outputs(
         let (sx, sy, cw, ch) = crop::resolve_single_crop(out, crop_region)?;
         if hdr && raw.color.is_hdr() && raw.format.is_10bit() {
             let mut buf = PixelBuffer::new_rgba16(cw, ch, raw.color);
-            if let PixelBuffer::Rgba16 { data, .. } = &mut buf {
-                simd::unpack_10bit_to_rgba16(&raw, sx, sy, cw as usize, ch as usize, data)?;
+            if let PixelBuffer::Rgba16 { data, clli, .. } = &mut buf {
+                *clli = simd::unpack_10bit_to_rgba16(&raw, sx, sy, cw as usize, ch as usize, data)?;
             }
             return Ok(buf);
         }

@@ -89,8 +89,15 @@ pub fn encode_jxl(buf: &PixelBuffer, config: &Config) -> Result<Vec<u8>, MilkErr
             height,
             data,
             color,
+            ..
         } => {
             let encoding = jxl_color_encoding(color);
+            // Per ISO/IEC 18181-1, ST.2084 PQ is absolute with a 10,000 cd/m² ceiling.
+            let target_intensity = if color.transfer == TransferFunction::St2084Pq {
+                10000.0
+            } else {
+                color.effective_max_lum() as f32
+            };
             let mut encoder = encoder_builder()
                 .parallel_runner(&runner)
                 .has_alpha(true)
@@ -99,7 +106,7 @@ pub fn encode_jxl(buf: &PixelBuffer, config: &Config) -> Result<Vec<u8>, MilkErr
                 .quality(if lossless { 0.0 } else { config.jxl_quality })
                 .uses_original_profile(true)
                 .color_encoding(encoding)
-                .target_intensity(color.effective_max_lum() as f32)
+                .target_intensity(target_intensity)
                 .build()
                 .map_err(|e| MilkError::Encode(e.to_string()))?;
             let info = ImageInfo::builder()
@@ -129,6 +136,7 @@ mod tests {
     fn test_config() -> Config {
         Config {
             cursor: false,
+            select: false,
             geometry: None,
             output: None,
             format: ImageFormat::Jxl,

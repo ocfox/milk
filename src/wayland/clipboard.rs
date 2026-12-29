@@ -10,6 +10,9 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::{
     self, ExtDataControlManagerV1,
 };
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::{
+    self, ExtDataControlOfferV1,
+};
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
     self, ExtDataControlSourceV1,
 };
@@ -88,9 +91,32 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if matches!(event, ext_data_control_device_v1::Event::Finished) {
-            state.cancelled = true;
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                // We only advertise our own selection and never read incoming offers.
+                id.destroy();
+            }
+            ext_data_control_device_v1::Event::Finished => {
+                state.cancelled = true;
+            }
+            _ => {}
         }
+    }
+
+    wayland_client::event_created_child!(ClipboardState, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for ClipboardState {
+    fn event(
+        _: &mut Self,
+        _: &ExtDataControlOfferV1,
+        _: ext_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 

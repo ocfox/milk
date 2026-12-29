@@ -81,19 +81,28 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for ColorQueryState {
     ) {
         match event {
             wp_image_description_info_v1::Event::TfNamed { tf } => {
-                let raw = match tf {
-                    WEnum::Value(v) => v as u32,
-                    WEnum::Unknown(u) => u,
+                use wp_color_manager_v1::TransferFunction as WpTf;
+                state.desc.transfer = match tf {
+                    WEnum::Value(WpTf::Bt1886) => TransferFunction::Bt1886,
+                    WEnum::Value(WpTf::Gamma22) => TransferFunction::Gamma22,
+                    WEnum::Value(WpTf::ExtLinear) => TransferFunction::ExtLinear,
+                    WEnum::Value(WpTf::Srgb) => TransferFunction::Srgb,
+                    WEnum::Value(WpTf::St2084Pq) => TransferFunction::St2084Pq,
+                    WEnum::Value(WpTf::Hlg) => TransferFunction::Hlg,
+                    WEnum::Value(other) => TransferFunction::Unknown(other as u32),
+                    WEnum::Unknown(u) => TransferFunction::Unknown(u),
                 };
-                state.desc.transfer = TransferFunction::from_wp_named(raw);
                 state.desc.source = ColorSource::WaylandColorManager;
             }
             wp_image_description_info_v1::Event::PrimariesNamed { primaries } => {
-                let raw = match primaries {
-                    WEnum::Value(v) => v as u32,
-                    WEnum::Unknown(u) => u,
+                use wp_color_manager_v1::Primaries as WpPrim;
+                state.desc.primaries = match primaries {
+                    WEnum::Value(WpPrim::Srgb) => Primaries::Srgb,
+                    WEnum::Value(WpPrim::Bt2020) => Primaries::Bt2020,
+                    WEnum::Value(WpPrim::DisplayP3) => Primaries::DisplayP3,
+                    WEnum::Value(other) => Primaries::Unknown(other as u32),
+                    WEnum::Unknown(u) => Primaries::Unknown(u),
                 };
-                state.desc.primaries = Primaries::from_wp_named(raw);
                 state.desc.source = ColorSource::WaylandColorManager;
             }
             wp_image_description_info_v1::Event::Luminances {

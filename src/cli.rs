@@ -47,6 +47,7 @@ impl ToneMapAlgo {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub cursor: bool,
+    pub select: bool,
     pub geometry: Option<Geometry>,
     pub output: Option<String>,
     pub format: ImageFormat,
@@ -68,6 +69,10 @@ struct RawArgs {
     #[argh(switch, short = 'c')]
     cursor: bool,
 
+    /// interactive freeze-frame region selector (built-in zwlr_layer_shell_v1 overlay)
+    #[argh(switch)]
+    select: bool,
+
     /// capture a specific geometry (e.g. "X,Y WxH" from slurp)
     #[argh(option, short = 'g')]
     geometry: Option<String>,
@@ -84,8 +89,8 @@ struct RawArgs {
     #[argh(switch)]
     hdr: bool,
 
-    /// HDR-to-SDR tone mapping algorithm: "agx" (default), "bt2390", or "clip"
-    #[argh(option, default = "String::from(\"agx\")")]
+    /// HDR-to-SDR tone mapping algorithm: "bt2390" (default), "clip", or "agx"
+    #[argh(option, default = "String::from(\"bt2390\")")]
     tonemap: String,
 
     /// PNG compression level (0=ultra-fast fdeflate, 1-9=zlib-rs)
@@ -172,6 +177,7 @@ pub fn parse_config() -> Result<Option<Config>, MilkError> {
 
     Ok(Some(Config {
         cursor: parsed.cursor,
+        select: parsed.select,
         geometry,
         output: parsed.output,
         format,

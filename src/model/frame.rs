@@ -1,5 +1,6 @@
 use crate::model::color::ColorDesc;
 use crate::model::pixel::{Geometry, PixelFormat};
+use crate::wayland::shm::ShmBuffer;
 
 /// Borrowed raw pixel view from a captured compositor buffer.
 pub struct RawFrame<'a> {
@@ -12,7 +13,7 @@ pub struct RawFrame<'a> {
     pub color: ColorDesc,
 }
 
-/// Output frame paired with its logical desktop placement.
+/// Output frame backed directly by its captured `memfd` SHM buffer (zero copy).
 pub struct CapturedOutput {
     pub logical_rect: Geometry,
     pub width: u32,
@@ -21,13 +22,13 @@ pub struct CapturedOutput {
     pub format: PixelFormat,
     pub y_invert: bool,
     pub color: ColorDesc,
-    pub pixels: Vec<u8>,
+    pub shm: ShmBuffer,
 }
 
 impl CapturedOutput {
     pub fn as_raw(&self) -> RawFrame<'_> {
         RawFrame {
-            data: &self.pixels,
+            data: self.shm.as_slice(),
             width: self.width,
             height: self.height,
             stride: self.stride,
@@ -36,6 +37,15 @@ impl CapturedOutput {
             color: self.color,
         }
     }
+}
+
+/// Per-frame HDR content light level measured from actual pixel values (CEA-861.3 / PNG 3.0 `cLLI`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ContentLightLevel {
+    /// Maximum single-pixel `max(R, G, B)` luminance in cd/m².
+    pub max_cll: f64,
+    /// Mean across the frame of per-pixel `max(R, G, B)` luminance in cd/m².
+    pub max_fall: f64,
 }
 
 /// Tightly packed RGBA output buffer ready for encoding.
@@ -50,6 +60,7 @@ pub enum PixelBuffer {
         height: u32,
         data: Vec<u16>,
         color: ColorDesc,
+        clli: Option<ContentLightLevel>,
     },
 }
 
@@ -76,6 +87,7 @@ impl PixelBuffer {
             height,
             data: vec![0u16; len],
             color,
+            clli: None,
         }
     }
 
