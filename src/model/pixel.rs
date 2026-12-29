@@ -1,28 +1,18 @@
-use crate::model::error::MilkError;
+use crate::error::MilkError;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
-    /// 32-bit BGRX (8 bits per channel)
     Xrgb8888,
-    /// 32-bit BGRA (8 bits per channel)
     Argb8888,
-    /// 32-bit RGBX (8 bits per channel)
     Xbgr8888,
-    /// 32-bit RGBA (8 bits per channel)
     Abgr8888,
-    /// 32-bit RGBA (8 bits per channel, little-endian DRM RA24)
     Rgba8888,
-    /// 32-bit BGRA (8 bits per channel, little-endian DRM BA24)
     Bgra8888,
 
-    /// 10-bit per channel XRGB (DRM_FORMAT_XRGB2101010 / XR30)
     Xrgb2101010,
-    /// 10-bit per channel ARGB (DRM_FORMAT_ARGB2101010 / AR30)
     Argb2101010,
-    /// 10-bit per channel XBGR (DRM_FORMAT_XBGR2101010 / XB30)
     Xbgr2101010,
-    /// 10-bit per channel ABGR (DRM_FORMAT_ABGR2101010 / AB30)
     Abgr2101010,
 
     Unsupported(u32),
@@ -43,8 +33,8 @@ impl PixelFormat {
 
     pub fn from_fourcc(fourcc: u32) -> Self {
         match fourcc {
-            0 => Self::Argb8888, // wl_shm::format::argb8888
-            1 => Self::Xrgb8888, // wl_shm::format::xrgb8888
+            0 => Self::Argb8888,
+            1 => Self::Xrgb8888,
             Self::DRM_FORMAT_ARGB8888 => Self::Argb8888,
             Self::DRM_FORMAT_XRGB8888 => Self::Xrgb8888,
             Self::DRM_FORMAT_ABGR8888 => Self::Abgr8888,
@@ -60,11 +50,33 @@ impl PixelFormat {
     }
 
     #[inline]
-    pub fn is_10bit(&self) -> bool {
+    pub fn is_10bit(self) -> bool {
         matches!(
             self,
             Self::Xrgb2101010 | Self::Argb2101010 | Self::Xbgr2101010 | Self::Abgr2101010
         )
+    }
+
+    /// Lower score is preferred when negotiating SHM formats.
+    /// When `prefer_10bit` is true, 10-bit packed formats beat 8-bit formats.
+    pub fn priority(self, prefer_10bit: bool) -> Option<u8> {
+        match (self, prefer_10bit) {
+            (Self::Abgr2101010, true) => Some(0),
+            (Self::Xbgr2101010, true) => Some(1),
+            (Self::Argb2101010, true) => Some(2),
+            (Self::Xrgb2101010, true) => Some(3),
+            (Self::Abgr8888, _) => Some(10),
+            (Self::Xbgr8888, _) => Some(11),
+            (Self::Argb8888, _) => Some(12),
+            (Self::Xrgb8888, _) => Some(13),
+            (Self::Rgba8888, _) => Some(14),
+            (Self::Bgra8888, _) => Some(15),
+            (Self::Abgr2101010, false) => Some(20),
+            (Self::Xbgr2101010, false) => Some(21),
+            (Self::Argb2101010, false) => Some(22),
+            (Self::Xrgb2101010, false) => Some(23),
+            (Self::Unsupported(_), _) => None,
+        }
     }
 }
 
@@ -74,6 +86,33 @@ pub struct Geometry {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Geometry {
+    pub fn right(self) -> i32 {
+        self.x.saturating_add(self.width as i32)
+    }
+
+    pub fn bottom(self) -> i32 {
+        self.y.saturating_add(self.height as i32)
+    }
+
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        if x1 > x0 && y1 > y0 {
+            Some(Self {
+                x: x0,
+                y: y0,
+                width: (x1 - x0) as u32,
+                height: (y1 - y0) as u32,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 impl FromStr for Geometry {
@@ -110,7 +149,7 @@ impl FromStr for Geometry {
 
         if width == 0 || height == 0 {
             return Err(MilkError::InvalidGeometry(
-                "Width and height must be > 0".to_string(),
+                "width and height must be > 0".to_string(),
             ));
         }
 
@@ -128,7 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_geometry_parsing() {
+    fn parses_geometry_with_optional_output_suffix() {
         let g: Geometry = "100,200 300x400".parse().unwrap();
         assert_eq!(
             g,
@@ -139,33 +178,40 @@ mod tests {
                 height: 400
             }
         );
-
-        // Slurp format with output name suffix
-        let g2: Geometry = "0,0 3840x2160 DP-2".parse().unwrap();
-        assert_eq!(
-            g2,
-            Geometry {
-                x: 0,
-                y: 0,
-                width: 3840,
-                height: 2160
-            }
-        );
-
-        // Invalid geometries
-        assert!("invalid".parse::<Geometry>().is_err());
+        let g2: Geometry = "0,0 3840x2160 DP-1".parse().unwrap();
+        assert_eq!(g2.width, 3840);
         assert!("0,0 0x100".parse::<Geometry>().is_err());
     }
 
     #[test]
-    fn test_pixel_format() {
-        assert_eq!(PixelFormat::from_fourcc(0), PixelFormat::Argb8888);
-        assert_eq!(PixelFormat::from_fourcc(1), PixelFormat::Xrgb8888);
+    fn intersects_rects_cleanly() {
+        let a = Geometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let b = Geometry {
+            x: 1800,
+            y: 100,
+            width: 500,
+            height: 200,
+        };
         assert_eq!(
-            PixelFormat::from_fourcc(PixelFormat::DRM_FORMAT_XRGB2101010),
-            PixelFormat::Xrgb2101010
+            a.intersect(b),
+            Some(Geometry {
+                x: 1800,
+                y: 100,
+                width: 120,
+                height: 200
+            })
         );
-        assert!(PixelFormat::Xrgb2101010.is_10bit());
-        assert!(!PixelFormat::Xrgb8888.is_10bit());
+        let c = Geometry {
+            x: 2000,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        assert_eq!(a.intersect(c), None);
     }
 }

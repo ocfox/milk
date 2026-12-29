@@ -1,6 +1,7 @@
-use crate::model::pixel::PixelFormat;
+use crate::model::color::ColorDesc;
+use crate::model::pixel::{Geometry, PixelFormat};
 
-/// Raw frame buffer directly mapped from Wayland compositor shared memory (memfd).
+/// Borrowed raw pixel view from a captured compositor buffer.
 pub struct RawFrame<'a> {
     pub data: &'a [u8],
     pub width: u32,
@@ -8,33 +9,81 @@ pub struct RawFrame<'a> {
     pub stride: u32,
     pub format: PixelFormat,
     pub y_invert: bool,
+    pub color: ColorDesc,
 }
 
-/// Contiguous, unpadded 8-bit RGBA image buffer ready for processing.
-/// Each pixel is strictly 4 bytes: `[R, G, B, A]`.
-/// Memory layout: row-major, tightly packed (`stride == width * 4`).
-pub struct RgbaImage {
+/// Output frame paired with its logical desktop placement.
+pub struct CapturedOutput {
+    pub logical_rect: Geometry,
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    pub stride: u32,
+    pub format: PixelFormat,
+    pub y_invert: bool,
+    pub color: ColorDesc,
+    pub pixels: Vec<u8>,
 }
 
-impl RgbaImage {
-    pub fn new(width: u32, height: u32) -> Self {
-        let size = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .expect("RgbaImage buffer size overflow");
+impl CapturedOutput {
+    pub fn as_raw(&self) -> RawFrame<'_> {
+        RawFrame {
+            data: &self.pixels,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format: self.format,
+            y_invert: self.y_invert,
+            color: self.color,
+        }
+    }
+}
 
-        Self {
+/// Tightly packed RGBA output buffer ready for encoding.
+pub enum PixelBuffer {
+    Rgba8 {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+    Rgba16 {
+        width: u32,
+        height: u32,
+        data: Vec<u16>,
+        color: ColorDesc,
+    },
+}
+
+impl PixelBuffer {
+    pub fn new_rgba8(width: u32, height: u32) -> Self {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .expect("Rgba8 buffer size overflow");
+        Self::Rgba8 {
             width,
             height,
-            data: vec![0u8; size],
+            data: vec![0u8; len],
         }
     }
 
-    #[inline]
-    pub fn row_bytes(&self) -> usize {
-        self.width as usize * 4
+    pub fn new_rgba16(width: u32, height: u32, color: ColorDesc) -> Self {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .expect("Rgba16 buffer size overflow");
+        Self::Rgba16 {
+            width,
+            height,
+            data: vec![0u16; len],
+            color,
+        }
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Rgba8 { width, height, .. } | Self::Rgba16 { width, height, .. } => {
+                (*width, *height)
+            }
+        }
     }
 }

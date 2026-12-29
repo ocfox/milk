@@ -1,0 +1,132 @@
+use crate::error::MilkError;
+use crate::model::color::ColorDesc;
+use crate::model::frame::PixelBuffer;
+use png::chunk::ChunkType;
+use png::{BitDepth, ColorType, Compression, DeflateCompression, Encoder, Filter};
+
+const CHUNK_CICP: ChunkType = ChunkType(*b"cICP");
+const CHUNK_MDCV: ChunkType = ChunkType(*b"mDCV");
+const CHUNK_CLLI: ChunkType = ChunkType(*b"cLLI");
+
+fn write_hdr_chunks<W: std::io::Write>(
+    writer: &mut png::Writer<W>,
+    color: &ColorDesc,
+) -> Result<(), MilkError> {
+    // PNG 3.0 cICP chunk (4 bytes): primaries, transfer, matrix (0=RGB), full_range (1)
+    let cicp = [color.primaries.cicp(), color.transfer.cicp(), 0u8, 1u8];
+    writer
+        .write_chunk(CHUNK_CICP, &cicp)
+        .map_err(|e| MilkError::Encode(e.to_string()))?;
+
+    // PNG 3.0 mDCV chunk (24 bytes): BT.2020 chromaticities (0.00002 units) + max/min lum (0.0001 cd/m²)
+    let (gx, gy, bx, by, rx, ry) = match color.primaries {
+        crate::model::color::Primaries::Bt2020 => (8500u16, 39850u16, 6550u16, 2300u16, 35400u16, 14600u16),
+        crate::model::color::Primaries::DisplayP3 => (13250, 34500, 7500, 3000, 34000, 16000),
+        _ => (15000, 30000, 7500, 3000, 32000, 16500),
+    };
+    let (wx, wy) = (15635u16, 16450u16); // D65
+    let max_lum = (color.effective_max_lum() * 10000.0).round() as u32;
+    let min_lum = (color.min_lum.max(0.0) * 10000.0).round() as u32;
+
+    let mut mdcv = [0u8; 24];
+    mdcv[0..2].copy_from_slice(&rx.to_be_bytes());
+    mdcv[2..4].copy_from_slice(&ry.to_be_bytes());
+    mdcv[4..6].copy_from_slice(&gx.to_be_bytes());
+    mdcv[6..8].copy_from_slice(&gy.to_be_bytes());
+    mdcv[8..10].copy_from_slice(&bx.to_be_bytes());
+    mdcv[10..12].copy_from_slice(&by.to_be_bytes());
+    mdcv[12..14].copy_from_slice(&wx.to_be_bytes());
+    mdcv[14..16].copy_from_slice(&wy.to_be_bytes());
+    mdcv[16..20].copy_from_slice(&max_lum.to_be_bytes());
+    mdcv[20..24].copy_from_slice(&min_lum.to_be_bytes());
+    writer
+        .write_chunk(CHUNK_MDCV, &mdcv)
+        .map_err(|e| MilkError::Encode(e.to_string()))?;
+
+    // PNG 3.0 cLLI chunk (8 bytes): MaxCLL, MaxFALL (0 = unknown) in 0.0001 cd/m²
+    let mut clli = [0u8; 8];
+    clli[0..4].copy_from_slice(&max_lum.to_be_bytes());
+    writer
+        .write_chunk(CHUNK_CLLI, &clli)
+        .map_err(|e| MilkError::Encode(e.to_string()))?;
+
+    Ok(())
+}
+
+/// Encodes `buf` using pure-Rust `png 0.18` (`fdeflate` for level 0, `zlib-rs` for 1-9).
+pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
+    let (width, height) = buf.dimensions();
+    let mut out = Vec::with_capacity((width as usize * height as usize).min(16 * 1024 * 1024));
+    {
+        let mut encoder = Encoder::new(&mut out, width, height);
+        encoder.set_color(ColorType::Rgba);
+        encoder.set_filter(Filter::Sub);
+
+        match level {
+            0 => encoder.set_deflate_compression(DeflateCompression::FdeflateUltraFast),
+            1..=9 => encoder.set_deflate_compression(DeflateCompression::Level(level)),
+            _ => encoder.set_compression(Compression::High),
+        }
+
+        match buf {
+            PixelBuffer::Rgba8 { data, .. } => {
+                encoder.set_depth(BitDepth::Eight);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| MilkError::Encode(e.to_string()))?;
+                writer
+                    .write_image_data(data)
+                    .map_err(|e| MilkError::Encode(e.to_string()))?;
+            }
+            PixelBuffer::Rgba16 { data, color, .. } => {
+                encoder.set_depth(BitDepth::Sixteen);
+                let mut writer = encoder
+                    .write_header()
+                    .map_err(|e| MilkError::Encode(e.to_string()))?;
+                write_hdr_chunks(&mut writer, color)?;
+                // PNG 16-bit samples are big-endian.
+                let mut be = Vec::with_capacity(data.len() * 2);
+                for &sample in data {
+                    be.extend_from_slice(&sample.to_be_bytes());
+                }
+                writer
+                    .write_image_data(&be)
+                    .map_err(|e| MilkError::Encode(e.to_string()))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::color::{ColorSource, Primaries, TransferFunction};
+
+    #[test]
+    fn writes_valid_sdr_png() {
+        let mut buf = PixelBuffer::new_rgba8(2, 2);
+        if let PixelBuffer::Rgba8 { data, .. } = &mut buf {
+            data.fill(180);
+        }
+        let bytes = encode_png(&buf, 0).unwrap();
+        assert_eq!(&bytes[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn writes_hdr_png3_cicp_mdcv_clli_chunks() {
+        let color = ColorDesc {
+            primaries: Primaries::Bt2020,
+            transfer: TransferFunction::St2084Pq,
+            min_lum: 0.005,
+            max_lum: 1000.0,
+            reference_lum: 203.0,
+            source: ColorSource::WaylandColorManager,
+        };
+        let buf = PixelBuffer::new_rgba16(2, 2, color);
+        let bytes = encode_png(&buf, 0).unwrap();
+        assert!(bytes.windows(4).any(|w| w == b"cICP"));
+        assert!(bytes.windows(4).any(|w| w == b"mDCV"));
+        assert!(bytes.windows(4).any(|w| w == b"cLLI"));
+    }
+}

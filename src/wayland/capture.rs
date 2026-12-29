@@ -1,98 +1,114 @@
-use crate::model::color::ColorInfo;
-use crate::model::error::MilkError;
-use crate::model::pixel::Geometry;
+use crate::error::MilkError;
+use crate::model::color::ColorDesc;
+use crate::model::frame::CapturedOutput;
+use crate::model::pixel::{Geometry, PixelFormat};
+use crate::wayland::color::query_output_color;
 use crate::wayland::shm::ShmBuffer;
-
 use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_output::{self, WlOutput};
+use wayland_client::protocol::wl_output::{self, Transform, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_shm::Format as WlShmFormat;
-use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_shm::{Format as WlShmFormat, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
-
-use wayland_protocols::wp::color_management::v1::client::wp_color_management_output_v1::{
-    self, WpColorManagementOutputV1,
+use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{
+    self, ExtImageCopyCaptureFrameV1,
 };
-use wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{
-    self, WpColorManagerV1,
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{
+    self, ExtImageCopyCaptureManagerV1,
 };
-use wayland_protocols::wp::color_management::v1::client::wp_image_description_info_v1::{
-    self, WpImageDescriptionInfoV1,
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::{
+    self, ExtImageCopyCaptureSessionV1,
 };
-use wayland_protocols::wp::color_management::v1::client::wp_image_description_v1::{
-    self, WpImageDescriptionV1,
-};
-
-use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_frame_v1::{
-    self, ZwlrScreencopyFrameV1,
-};
-use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
-
-const WL_OUTPUT_VERSION: u32 = 4;
-const WL_SHM_VERSION: u32 = 1;
-const SCREENCOPY_VERSION: u32 = 3;
-const COLOR_MANAGER_VERSION: u32 = 2;
-
-const FLAG_Y_INVERT: u32 = 1;
-const OVERLAY_CURSOR_ENABLED: i32 = 1;
-const OVERLAY_CURSOR_DISABLED: i32 = 0;
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 
 #[derive(Debug, Clone)]
-pub struct OutputEntry {
+pub struct OutputInfo {
     pub wl_output: WlOutput,
     pub name: Option<String>,
     pub x: i32,
     pub y: i32,
-    pub width: i32,
-    pub height: i32,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub mode_w: u32,
+    pub mode_h: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct BufferInfo {
-    pub format: u32,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-}
-
-pub struct WaylandState {
-    pub outputs: Vec<OutputEntry>,
-    pub shm: Option<WlShm>,
-    pub screencopy_mgr: Option<ZwlrScreencopyManagerV1>,
-    pub color_mgr: Option<WpColorManagerV1>,
-
-    // Screencopy state
-    pub frame: Option<ZwlrScreencopyFrameV1>,
-    pub buffer_info: Option<BufferInfo>,
-    pub shm_buffer: Option<ShmBuffer>,
-    pub y_invert: bool,
-    pub ready: bool,
-    pub failed: bool,
-
-    // Color management state
-    pub color_info: ColorInfo,
-}
-
-impl WaylandState {
-    pub fn new() -> Self {
-        Self {
-            outputs: Vec::new(),
-            shm: None,
-            screencopy_mgr: None,
-            color_mgr: None,
-            frame: None,
-            buffer_info: None,
-            shm_buffer: None,
-            y_invert: false,
-            ready: false,
-            failed: false,
-            color_info: ColorInfo::default(),
+impl OutputInfo {
+    pub fn logical_rect(&self) -> Geometry {
+        Geometry {
+            x: self.x,
+            y: self.y,
+            width: if self.logical_w > 0 {
+                self.logical_w
+            } else {
+                self.mode_w
+            },
+            height: if self.logical_h > 0 {
+                self.logical_h
+            } else {
+                self.mode_h
+            },
         }
     }
 }
 
-impl Dispatch<WlRegistry, ()> for WaylandState {
+struct State {
+    outputs: Vec<OutputInfo>,
+    xdg_outputs: Vec<(usize, ZxdgOutputV1)>,
+    shm: Option<WlShm>,
+    xdg_output_mgr: Option<ZxdgOutputManagerV1>,
+    capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
+    output_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
+    color_mgr_global: Option<(u32, u32)>,
+
+    // Active ext_image_copy_capture session state
+    buf_width: u32,
+    buf_height: u32,
+    shm_formats: Vec<u32>,
+    constraints_done: bool,
+    session_stopped: bool,
+    frame_ready: bool,
+    frame_failed: bool,
+    y_invert: bool,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            outputs: Vec::new(),
+            xdg_outputs: Vec::new(),
+            shm: None,
+            xdg_output_mgr: None,
+            capture_mgr: None,
+            output_source_mgr: None,
+            color_mgr_global: None,
+            buf_width: 0,
+            buf_height: 0,
+            shm_formats: Vec::new(),
+            constraints_done: false,
+            session_stopped: false,
+            frame_ready: false,
+            frame_failed: false,
+            y_invert: false,
+        }
+    }
+
+    fn reset_capture(&mut self) {
+        self.buf_width = 0;
+        self.buf_height = 0;
+        self.shm_formats.clear();
+        self.constraints_done = false;
+        self.session_stopped = false;
+        self.frame_ready = false;
+        self.frame_failed = false;
+        self.y_invert = false;
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for State {
     fn event(
         state: &mut Self,
         registry: &WlRegistry,
@@ -109,29 +125,48 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
         {
             match interface.as_str() {
                 "wl_output" => {
-                    let version = version.min(WL_OUTPUT_VERSION);
-                    let output = registry.bind::<WlOutput, _, _>(name, version, qh, ());
-                    state.outputs.push(OutputEntry {
-                        wl_output: output,
+                    let wl_output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.outputs.push(OutputInfo {
+                        wl_output,
                         name: None,
                         x: 0,
                         y: 0,
-                        width: 0,
-                        height: 0,
+                        logical_w: 0,
+                        logical_h: 0,
+                        mode_w: 0,
+                        mode_h: 0,
                     });
                 }
                 "wl_shm" => {
-                    state.shm = Some(registry.bind::<WlShm, _, _>(name, WL_SHM_VERSION, qh, ()));
+                    state.shm = Some(registry.bind::<WlShm, _, _>(name, 1, qh, ()));
                 }
-                "zwlr_screencopy_manager_v1" => {
-                    let version = version.min(SCREENCOPY_VERSION);
-                    state.screencopy_mgr =
-                        Some(registry.bind::<ZwlrScreencopyManagerV1, _, _>(name, version, qh, ()));
+                "zxdg_output_manager_v1" => {
+                    state.xdg_output_mgr = Some(registry.bind::<ZxdgOutputManagerV1, _, _>(
+                        name,
+                        version.min(3),
+                        qh,
+                        (),
+                    ));
+                }
+                "ext_image_copy_capture_manager_v1" => {
+                    state.capture_mgr = Some(registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.output_source_mgr =
+                        Some(registry.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
                 }
                 "wp_color_manager_v1" => {
-                    let version = version.min(COLOR_MANAGER_VERSION);
-                    state.color_mgr =
-                        Some(registry.bind::<WpColorManagerV1, _, _>(name, version, qh, ()));
+                    state.color_mgr_global = Some((name, version));
                 }
                 _ => {}
             }
@@ -139,7 +174,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WlOutput, ()> for WaylandState {
+impl Dispatch<WlOutput, ()> for State {
     fn event(
         state: &mut Self,
         output: &WlOutput,
@@ -150,21 +185,26 @@ impl Dispatch<WlOutput, ()> for WaylandState {
     ) {
         if let Some(entry) = state.outputs.iter_mut().find(|o| &o.wl_output == output) {
             match event {
-                wl_output::Event::Name { name } => {
-                    entry.name = Some(name);
-                }
+                wl_output::Event::Name { name } => entry.name = Some(name),
                 wl_output::Event::Geometry { x, y, .. } => {
-                    entry.x = x;
-                    entry.y = y;
+                    if entry.logical_w == 0 {
+                        entry.x = x;
+                        entry.y = y;
+                    }
                 }
-                wl_output::Event::Mode { flags, width, height, .. } => {
+                wl_output::Event::Mode {
+                    flags,
+                    width,
+                    height,
+                    ..
+                } => {
                     let is_current = match flags {
                         WEnum::Value(f) => f.contains(wl_output::Mode::Current),
                         WEnum::Unknown(u) => (u & 1) != 0,
                     };
                     if is_current {
-                        entry.width = width;
-                        entry.height = height;
+                        entry.mode_w = width as u32;
+                        entry.mode_h = height as u32;
                     }
                 }
                 _ => {}
@@ -173,7 +213,48 @@ impl Dispatch<WlOutput, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WlShm, ()> for WaylandState {
+impl Dispatch<ZxdgOutputManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZxdgOutputManagerV1,
+        _: wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(entry) = state.outputs.get_mut(*idx) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                entry.x = x;
+                entry.y = y;
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                entry.logical_w = width.max(0) as u32;
+                entry.logical_h = height.max(0) as u32;
+            }
+            zxdg_output_v1::Event::Name { name } => {
+                entry.name = Some(name);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlShm, ()> for State {
     fn event(
         _: &mut Self,
         _: &WlShm,
@@ -185,7 +266,7 @@ impl Dispatch<WlShm, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WlShmPool, ()> for WaylandState {
+impl Dispatch<WlShmPool, ()> for State {
     fn event(
         _: &mut Self,
         _: &WlShmPool,
@@ -197,7 +278,7 @@ impl Dispatch<WlShmPool, ()> for WaylandState {
     }
 }
 
-impl Dispatch<WlBuffer, ()> for WaylandState {
+impl Dispatch<WlBuffer, ()> for State {
     fn event(
         _: &mut Self,
         _: &WlBuffer,
@@ -209,11 +290,11 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
     }
 }
 
-impl Dispatch<ZwlrScreencopyManagerV1, ()> for WaylandState {
+impl Dispatch<ExtImageCopyCaptureManagerV1, ()> for State {
     fn event(
         _: &mut Self,
-        _: &ZwlrScreencopyManagerV1,
-        _: wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Event,
+        _: &ExtImageCopyCaptureManagerV1,
+        _: ext_image_copy_capture_manager_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
@@ -221,352 +302,267 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for WaylandState {
     }
 }
 
-impl Dispatch<ZwlrScreencopyFrameV1, ()> for WaylandState {
+impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtOutputImageCaptureSourceManagerV1,
+        _: wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCaptureSourceV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtImageCaptureSourceV1,
+        _: wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
     fn event(
         state: &mut Self,
-        frame: &ZwlrScreencopyFrameV1,
-        event: zwlr_screencopy_frame_v1::Event,
+        _: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
         _: &(),
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_screencopy_frame_v1::Event::Buffer {
-                format,
-                width,
-                height,
-                stride,
-            } => {
-                let fourcc: u32 = match format {
-                    WEnum::Value(fmt) => fmt as u32,
-                    WEnum::Unknown(val) => val,
-                };
-
-                let shm_format = match format {
-                    WEnum::Value(fmt) => fmt,
-                    WEnum::Unknown(val) => match WlShmFormat::try_from(val) {
-                        Ok(f) => f,
-                        Err(_) => {
-                            eprintln!("Unknown buffer format {val:#x}");
-                            state.failed = true;
-                            return;
-                        }
-                    },
-                };
-
-                state.buffer_info = Some(BufferInfo {
-                    format: fourcc,
-                    width,
-                    height,
-                    stride,
-                });
-
-                if state.shm_buffer.is_some() {
-                    return;
-                }
-
-                if let Some(shm) = &state.shm {
-                    match ShmBuffer::new(
-                        shm,
-                        width as i32,
-                        height as i32,
-                        stride as i32,
-                        shm_format,
-                        qh,
-                    ) {
-                        Ok(shm_buf) => {
-                            frame.copy(shm_buf.wl_buffer());
-                            state.shm_buffer = Some(shm_buf);
-                        }
-                        Err(e) => {
-                            eprintln!("Failed to allocate ShmBuffer: {e}");
-                            state.failed = true;
-                        }
-                    }
-                }
+            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                state.buf_width = width;
+                state.buf_height = height;
             }
-            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
-                let y_invert = match flags {
-                    WEnum::Value(f) => f.contains(zwlr_screencopy_frame_v1::Flags::YInvert),
-                    WEnum::Unknown(u) => (u & FLAG_Y_INVERT) != 0,
+            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
+                let raw = match format {
+                    WEnum::Value(f) => f as u32,
+                    WEnum::Unknown(u) => u,
                 };
-                state.y_invert = y_invert;
+                state.shm_formats.push(raw);
             }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
-                state.ready = true;
+            ext_image_copy_capture_session_v1::Event::Done => {
+                state.constraints_done = true;
             }
-            zwlr_screencopy_frame_v1::Event::Failed => {
-                state.failed = true;
+            ext_image_copy_capture_session_v1::Event::Stopped => {
+                state.session_stopped = true;
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<WpColorManagerV1, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &WpColorManagerV1,
-        _: wp_color_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WpColorManagementOutputV1, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        _: &WpColorManagementOutputV1,
-        _: wp_color_management_output_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
-impl Dispatch<WpImageDescriptionV1, ()> for WaylandState {
-    fn event(
-        _: &mut Self,
-        image_desc: &WpImageDescriptionV1,
-        event: wp_image_description_v1::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wp_image_description_v1::Event::Ready { .. }
-            | wp_image_description_v1::Event::Ready2 { .. } => {
-                // When image_desc is ready, request information
-                let _info = image_desc.get_information(qh, ());
-                image_desc.destroy();
-            }
-            wp_image_description_v1::Event::Failed { .. } => {
-                // Failed: leave color info unset (treated as sRGB)
-                image_desc.destroy();
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WpImageDescriptionInfoV1, ()> for WaylandState {
+impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
     fn event(
         state: &mut Self,
-        _info: &WpImageDescriptionInfoV1,
-        event: wp_image_description_info_v1::Event,
+        _: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wp_image_description_info_v1::Event::TfNamed { tf } => {
-                let val: u32 = match tf {
-                    WEnum::Value(v) => v as u32,
-                    WEnum::Unknown(u) => u,
-                };
-                state.color_info.tf_named = val;
-                state.color_info.has_tf = true;
+            ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
+                state.y_invert = matches!(
+                    transform,
+                    WEnum::Value(Transform::Flipped)
+                        | WEnum::Value(Transform::Flipped90)
+                        | WEnum::Value(Transform::Flipped180)
+                        | WEnum::Value(Transform::Flipped270)
+                );
             }
-            wp_image_description_info_v1::Event::PrimariesNamed { primaries } => {
-                let val: u32 = match primaries {
-                    WEnum::Value(v) => v as u32,
-                    WEnum::Unknown(u) => u,
-                };
-                state.color_info.primaries_named = val;
-                state.color_info.has_primaries = true;
+            ext_image_copy_capture_frame_v1::Event::Ready => {
+                state.frame_ready = true;
             }
-            wp_image_description_info_v1::Event::Luminances {
-                max_lum,
-                reference_lum,
-                ..
-            } => {
-                state.color_info.max_lum = max_lum as f64;
-                state.color_info.reference_lum = reference_lum as f64;
-                state.color_info.has_luminances = true;
+            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                let _ = reason;
+                state.frame_failed = true;
             }
-            wp_image_description_info_v1::Event::Done => {}
             _ => {}
         }
     }
 }
 
-pub struct CaptureSession {
-    pub event_queue: EventQueue<WaylandState>,
-    pub qh: QueueHandle<WaylandState>,
-    pub state: WaylandState,
-}
-
-impl CaptureSession {
-    pub fn connect() -> Result<Self, MilkError> {
-        let conn =
-            Connection::connect_to_env().map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
-
-        let mut event_queue = conn.new_event_queue();
-        let qh = event_queue.handle();
-        let mut state = WaylandState::new();
-
-        // Bind registry and discover globals
-        let _registry = conn.display().get_registry(&qh, ());
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
-
-        // Roundtrip again to receive output names and initial events
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
-
-        if state.shm.is_none() {
-            return Err(MilkError::MissingGlobal("wl_shm"));
-        }
-        if state.screencopy_mgr.is_none() {
-            return Err(MilkError::MissingGlobal("zwlr_screencopy_manager_v1"));
-        }
-
-        Ok(Self {
-            event_queue,
-            qh,
-            state,
+fn pick_best_format(formats: &[u32], prefer_10bit: bool) -> Result<(u32, PixelFormat), MilkError> {
+    formats
+        .iter()
+        .copied()
+        .filter_map(|raw| {
+            let pf = PixelFormat::from_fourcc(raw);
+            pf.priority(prefer_10bit).map(|score| (score, raw, pf))
         })
-    }
+        .min_by_key(|(score, _, _)| *score)
+        .map(|(_, raw, pf)| (raw, pf))
+        .ok_or_else(|| {
+            let first = formats.first().copied().unwrap_or(0);
+            MilkError::UnsupportedFormat(first)
+        })
+}
 
-    pub fn query_color_info(&mut self, output: &WlOutput) -> ColorInfo {
-        if let Some(color_mgr) = &self.state.color_mgr {
-            let cm_output = color_mgr.get_output(output, &self.qh, ());
-            let img_desc = cm_output.get_image_description(&self.qh, ());
+/// Captures one or more outputs using Sway 1.12+'s `ext-image-copy-capture-v1` protocol.
+pub fn capture_outputs(
+    target_name: Option<&str>,
+    geometry: Option<Geometry>,
+    cursor: bool,
+    prefer_10bit: bool,
+) -> Result<Vec<CapturedOutput>, MilkError> {
+    let conn = Connection::connect_to_env().map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
+    let mut queue: EventQueue<State> = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut state = State::new();
 
-            // Roundtrip 1: wait for image_desc ready event (which calls get_information)
-            let _ = self.event_queue.roundtrip(&mut self.state);
-            // Roundtrip 2: wait for image_desc_info events (TfNamed, Primaries, Luminances, Done)
-            let _ = self.event_queue.roundtrip(&mut self.state);
+    let _registry = conn.display().get_registry(&qh, ());
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
 
-            cm_output.destroy();
-            img_desc.destroy();
+    // Bind xdg_output for accurate logical positions/sizes under fractional/integer scaling.
+    if let Some(ref mgr) = state.xdg_output_mgr {
+        for (idx, out) in state.outputs.iter().enumerate() {
+            let xo = mgr.get_xdg_output(&out.wl_output, &qh, idx);
+            state.xdg_outputs.push((idx, xo));
         }
-
-        self.state.color_info
     }
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
 
-    /// Captures a frame from a Wayland output.
-    ///
-    /// TODO(multi-monitor): Currently, milk captures from a single output (either specified via
-    /// `-o <name>` or falling back to the first detected output).
-    /// To support full multi-monitor setups:
-    /// 1. Full-desktop spanning capture: calculate the bounding box bounding all active `wl_output`
-    ///    geometries, capture each output concurrently via screencopy, and composite/blit their
-    ///    frames into a single combined canvas.
-    /// 2. Cross-monitor region capture: detect when a `Geometry` intersects multiple outputs,
-    ///    crop each intersecting sub-region, and stitch them onto the final target canvas.
-    ///
-    /// Deferred for now as single-monitor ultra-low latency (<200ms) is the current priority.
-    pub fn capture(
-        mut self,
-        target_output_name: Option<&str>,
-        overlay_cursor: bool,
-        geometry: Option<&Geometry>,
-    ) -> Result<(ShmBuffer, BufferInfo, bool, ColorInfo), MilkError> {
-        // Select output
-        let (output_wl, out_x, out_y) = if let Some(name) = target_output_name {
-            self.state
-                .outputs
-                .iter()
-                .find(|o| o.name.as_deref() == Some(name))
-                .map(|o| (o.wl_output.clone(), o.x, o.y))
-                .ok_or_else(|| MilkError::OutputNotFound(name.to_string()))?
-        } else if let Some(geom) = geometry {
-            // Find output containing the region top-left/center
-            let target = self
-                .state
-                .outputs
-                .iter()
-                .find(|o| {
-                    let w = if o.width > 0 { o.width } else { i32::MAX / 2 };
-                    let h = if o.height > 0 { o.height } else { i32::MAX / 2 };
-                    geom.x >= o.x && geom.x < o.x + w && geom.y >= o.y && geom.y < o.y + h
-                })
-                .or_else(|| self.state.outputs.first())
-                .ok_or_else(|| {
-                    MilkError::CaptureFailed("No Wayland outputs detected".to_string())
-                })?;
-            (target.wl_output.clone(), target.x, target.y)
+    let shm = state
+        .shm
+        .clone()
+        .ok_or(MilkError::MissingGlobal("wl_shm"))?;
+    let capture_mgr = state
+        .capture_mgr
+        .clone()
+        .ok_or(MilkError::MissingGlobal("ext_image_copy_capture_manager_v1"))?;
+    let source_mgr = state.output_source_mgr.clone().ok_or(MilkError::MissingGlobal(
+        "ext_output_image_capture_source_manager_v1",
+    ))?;
+
+    let targets: Vec<OutputInfo> = if let Some(name) = target_name {
+        let found = state
+            .outputs
+            .iter()
+            .find(|o| o.name.as_deref() == Some(name))
+            .cloned()
+            .ok_or_else(|| MilkError::OutputNotFound(name.to_string()))?;
+        vec![found]
+    } else if let Some(geom) = geometry {
+        let hits: Vec<OutputInfo> = state
+            .outputs
+            .iter()
+            .filter(|o| o.logical_rect().intersect(geom).is_some())
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            return Err(MilkError::InvalidGeometry(
+                "requested geometry does not intersect any output".to_string(),
+            ));
+        }
+        hits
+    } else {
+        if state.outputs.is_empty() {
+            return Err(MilkError::CaptureFailed("no Wayland outputs found".to_string()));
+        }
+        state.outputs.clone()
+    };
+
+    let options = if cursor {
+        ext_image_copy_capture_manager_v1::Options::PaintCursors
+    } else {
+        ext_image_copy_capture_manager_v1::Options::empty()
+    };
+
+    let mut captured = Vec::with_capacity(targets.len());
+
+    for out in targets {
+        let color: ColorDesc = if let Some((cm_name, cm_ver)) = state.color_mgr_global {
+            query_output_color(&conn, cm_name, cm_ver, &out.wl_output)
         } else {
-            self.state
-                .outputs
-                .first()
-                .map(|o| (o.wl_output.clone(), o.x, o.y))
-                .ok_or_else(|| {
-                    MilkError::CaptureFailed("No Wayland outputs detected".to_string())
-                })?
+            ColorDesc::default()
         };
 
-        // Query color management for the selected output
-        let _ = self.query_color_info(&output_wl);
+        state.reset_capture();
+        let source = source_mgr.create_source(&out.wl_output, &qh, ());
+        let session = capture_mgr.create_session(&source, options, &qh, ());
 
-        let screencopy_mgr = self
-            .state
-            .screencopy_mgr
-            .as_ref()
-            .ok_or(MilkError::MissingGlobal("zwlr_screencopy_manager_v1"))?;
-
-        let overlay = if overlay_cursor {
-            OVERLAY_CURSOR_ENABLED
-        } else {
-            OVERLAY_CURSOR_DISABLED
-        };
-
-        // Start capture: if geometry is specified, use capture_output_region
-        let frame = if let Some(geom) = geometry {
-            let local_x = geom.x - out_x;
-            let local_y = geom.y - out_y;
-            screencopy_mgr.capture_output_region(
-                overlay,
-                &output_wl,
-                local_x,
-                local_y,
-                geom.width as i32,
-                geom.height as i32,
-                &self.qh,
-                (),
-            )
-        } else {
-            screencopy_mgr.capture_output(overlay, &output_wl, &self.qh, ())
-        };
-
-        self.state.frame = Some(frame);
-
-        // Run event loop until capture is ready or failed
-        while !self.state.ready && !self.state.failed {
-            self.event_queue
-                .blocking_dispatch(&mut self.state)
+        while !state.constraints_done && !state.session_stopped {
+            queue
+                .blocking_dispatch(&mut state)
                 .map_err(|e| MilkError::CaptureFailed(e.to_string()))?;
         }
-
-        if self.state.failed {
+        if state.session_stopped {
+            session.destroy();
+            source.destroy();
             return Err(MilkError::CaptureFailed(
-                "Compositor reported frame failed".to_string(),
+                "capture session stopped before buffer constraints".to_string(),
             ));
         }
 
-        let color_info = self.state.color_info;
+        let want_10bit = prefer_10bit || color.is_hdr();
+        let (raw_fmt, pixel_format) = pick_best_format(&state.shm_formats, want_10bit)?;
+        let shm_format = WlShmFormat::try_from(raw_fmt)
+            .map_err(|_| MilkError::UnsupportedFormat(raw_fmt))?;
 
-        let buffer_info = self
-            .state
-            .buffer_info
-            .ok_or_else(|| MilkError::CaptureFailed("No buffer event received".to_string()))?;
+        let width = state.buf_width;
+        let height = state.buf_height;
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| MilkError::CaptureFailed("stride overflow".to_string()))?;
 
-        let shm_buf = self
-            .state
-            .shm_buffer
-            .take()
-            .ok_or_else(|| MilkError::CaptureFailed("No SHM buffer allocated".to_string()))?;
+        let shm_buf = ShmBuffer::new(
+            &shm,
+            width as i32,
+            height as i32,
+            stride as i32,
+            shm_format,
+            &qh,
+        )?;
 
-        if let Some(frame) = self.state.frame.take() {
-            frame.destroy();
+        let frame = session.create_frame(&qh, ());
+        frame.attach_buffer(shm_buf.wl_buffer());
+        frame.damage_buffer(0, 0, width as i32, height as i32);
+        frame.capture();
+
+        while !state.frame_ready && !state.frame_failed && !state.session_stopped {
+            queue
+                .blocking_dispatch(&mut state)
+                .map_err(|e| MilkError::CaptureFailed(e.to_string()))?;
         }
 
-        Ok((shm_buf, buffer_info, self.state.y_invert, color_info))
+        let y_invert = state.y_invert;
+        let failed = state.frame_failed || state.session_stopped;
+        frame.destroy();
+        session.destroy();
+        source.destroy();
+
+        if failed {
+            return Err(MilkError::CaptureFailed(
+                "compositor reported ext-image-copy-capture frame failure".to_string(),
+            ));
+        }
+
+        captured.push(CapturedOutput {
+            logical_rect: out.logical_rect(),
+            width,
+            height,
+            stride,
+            format: pixel_format,
+            y_invert,
+            color,
+            pixels: shm_buf.as_slice().to_vec(),
+        });
     }
+
+    for (_, xo) in state.xdg_outputs.drain(..) {
+        xo.destroy();
+    }
+
+    Ok(captured)
 }
