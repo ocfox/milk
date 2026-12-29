@@ -4,7 +4,6 @@ pub mod tonemap;
 
 use crate::cli::ToneMapAlgo;
 use crate::error::MilkError;
-use crate::model::color::ColorDesc;
 use crate::model::frame::{BufferTransform, CapturedOutput, Channels, PixelBuffer, RawFrame};
 use crate::model::pixel::Geometry;
 use std::borrow::Cow;
@@ -216,7 +215,6 @@ pub fn process_outputs(
         Channels::Rgb
     };
     let ch_count = channels.count();
-    let primary_color: ColorDesc = outputs[0].color;
     let best_ppm = plan
         .slices
         .iter()
@@ -264,6 +262,5 @@ pub fn process_outputs(
         }
     }
 
-    let _ = (hdr, primary_color);
     Ok(canvas)
 }

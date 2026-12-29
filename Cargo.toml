@@ -9,9 +9,9 @@ fearless_simd = "1.4"
 jpeg-encoder = "0.7"
 jpegxl-rs = { version = "0.17", default-features = false }
 jpegxl-sys = "0.14"
-png = { version = "0.18", features = ["zlib-rs"] }
+png = "0.18"
 rayon = "1.10"
-rustix = { version = "1", features = ["fs", "shm", "mm"] }
+rustix = { version = "1", features = ["fs", "mm"] }
 ultrahdr-rs = "0.3"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
