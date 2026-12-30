@@ -213,7 +213,7 @@ fn agx_contrast(x: f64) -> f64 {
 }
 
 #[inline]
-fn apply_agx(rgb: [f64; 3]) -> [f64; 3] {
+pub fn apply_agx(rgb: [f64; 3]) -> [f64; 3] {
     const MIN_EV: f64 = -12.47393;
     const MAX_EV: f64 = 4.026069;
 
@@ -340,10 +340,11 @@ pub fn tonemap_to_u8(
                         decode[b_i as usize],
                     ]
                 } else {
-                    let (r_b, g_b, b_b) = if is_xbgr {
-                        (s[0], s[1], s[2])
-                    } else {
-                        (s[2], s[1], s[0])
+                    let (r_b, g_b, b_b) = match raw.format {
+                        PixelFormat::Xbgr8888 | PixelFormat::Abgr8888 => (s[0], s[1], s[2]),
+                        PixelFormat::Rgba8888 | PixelFormat::Rgbx8888 => (s[3], s[2], s[1]),
+                        PixelFormat::Bgra8888 | PixelFormat::Bgrx8888 => (s[1], s[2], s[3]),
+                        _ => (s[2], s[1], s[0]),
                     };
                     [
                         decode[(r_b as usize * (DECODE_LUT_SIZE - 1)) / 255],

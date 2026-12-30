@@ -47,7 +47,9 @@ fn swizzle_row_8bit_rgba<S: Simd>(simd: S, src: &[u8], dst: &mut [u8], format: P
             PixelFormat::Xbgr8888 => [c0, c1, c2, opaque],
             PixelFormat::Abgr8888 => [c0, c1, c2, c3],
             PixelFormat::Rgba8888 => [c3, c2, c1, c0],
+            PixelFormat::Rgbx8888 => [c3, c2, c1, opaque],
             PixelFormat::Bgra8888 => [c1, c2, c3, c0],
+            PixelFormat::Bgrx8888 => [c1, c2, c3, opaque],
             _ => unreachable!(),
         };
         u8x16::store_four_interleaved(out, &mut dst[i..i + STEP]);
@@ -64,7 +66,9 @@ fn swizzle_row_8bit_rgba<S: Simd>(simd: S, src: &[u8], dst: &mut [u8], format: P
                 PixelFormat::Xbgr8888 => [s[0], s[1], s[2], OPAQUE_U8],
                 PixelFormat::Abgr8888 => *s,
                 PixelFormat::Rgba8888 => [s[3], s[2], s[1], s[0]],
+                PixelFormat::Rgbx8888 => [s[3], s[2], s[1], OPAQUE_U8],
                 PixelFormat::Bgra8888 => [s[1], s[2], s[3], s[0]],
+                PixelFormat::Bgrx8888 => [s[1], s[2], s[3], OPAQUE_U8],
                 _ => unreachable!(),
             };
         }
@@ -163,12 +167,12 @@ pub fn swizzle_to_u8(
                                     *d = [s[0], s[1], s[2]];
                                 }
                             }
-                            PixelFormat::Rgba8888 => {
+                            PixelFormat::Rgba8888 | PixelFormat::Rgbx8888 => {
                                 for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
                                     *d = [s[3], s[2], s[1]];
                                 }
                             }
-                            PixelFormat::Bgra8888 => {
+                            PixelFormat::Bgra8888 | PixelFormat::Bgrx8888 => {
                                 for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
                                     *d = [s[1], s[2], s[3]];
                                 }

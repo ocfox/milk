@@ -151,11 +151,138 @@ fn blit_bilinear(
     }
 }
 
+#[inline]
+fn lanczos2(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-12 {
+        1.0
+    } else if ax >= 2.0 {
+        0.0
+    } else {
+        let px = std::f64::consts::PI * ax;
+        (px.sin() / px) * ((px * 0.5).sin() / (px * 0.5))
+    }
+}
+
+/// Separable 2-lobe Lanczos resampling for downscaling below 0.75x (matches `grim/render.c`).
+fn blit_lanczos2(
+    src: &[u8],
+    canvas: &mut [u8],
+    canvas_stride: usize,
+    slice: &crop::BlitSlice,
+    ch: usize,
+) {
+    let src_w = slice.src_w as usize;
+    let src_h = slice.src_h as usize;
+    let dst_w = slice.dst_w as usize;
+    let dst_h = slice.dst_h as usize;
+    let sx_scale = src_w as f64 / dst_w as f64;
+    let sy_scale = src_h as f64 / dst_h as f64;
+    let rx = sx_scale.max(1.0);
+    let ry = sy_scale.max(1.0);
+    let wx_half = 2.0 * rx;
+    let wy_half = 2.0 * ry;
+
+    // Horizontal pass into an intermediate f32 buffer of size dst_w x src_h.
+    let mut horiz = vec![0.0f32; src_h * dst_w * ch];
+    for sy in 0..src_h {
+        let src_row = sy * src_w * ch;
+        let tmp_row = sy * dst_w * ch;
+        for dx in 0..dst_w {
+            let cx = (dx as f64 + 0.5) * sx_scale - 0.5;
+            let x0 = (cx - wx_half).floor().max(0.0) as usize;
+            let x1 = (cx + wx_half).ceil().min(src_w.saturating_sub(1) as f64) as usize;
+            let mut acc = [0.0f64; 4];
+            let mut wsum = 0.0f64;
+            for sx in x0..=x1 {
+                let w = lanczos2((sx as f64 - cx) / rx);
+                wsum += w;
+                let off = src_row + sx * ch;
+                for c in 0..ch {
+                    acc[c] += src[off + c] as f64 * w;
+                }
+            }
+            let inv = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 0.0 };
+            let out_off = tmp_row + dx * ch;
+            for c in 0..ch {
+                horiz[out_off + c] = (acc[c] * inv) as f32;
+            }
+        }
+    }
+
+    // Vertical pass into the destination canvas.
+    for dy in 0..dst_h {
+        let cy = (dy as f64 + 0.5) * sy_scale - 0.5;
+        let y0 = (cy - wy_half).floor().max(0.0) as usize;
+        let y1 = (cy + wy_half).ceil().min(src_h.saturating_sub(1) as f64) as usize;
+        let dst_row = (slice.dst_y + dy) * canvas_stride + slice.dst_x * ch;
+        for dx in 0..dst_w {
+            let mut acc = [0.0f64; 4];
+            let mut wsum = 0.0f64;
+            for sy in y0..=y1 {
+                let w = lanczos2((sy as f64 - cy) / ry);
+                wsum += w;
+                let off = (sy * dst_w + dx) * ch;
+                for c in 0..ch {
+                    acc[c] += horiz[off + c] as f64 * w;
+                }
+            }
+            let inv = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 0.0 };
+            let out_off = dst_row + dx * ch;
+            for c in 0..ch {
+                canvas[out_off + c] = (acc[c] * inv).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn process_single_output(
+    out: &CapturedOutput,
+    crop_region: Option<Geometry>,
+    hdr: bool,
+    tonemap: ToneMapAlgo,
+) -> Result<PixelBuffer, MilkError> {
+    let raw = out.as_raw();
+    let (sx, sy, cw, ch) = crop::resolve_single_crop(out, crop_region)?;
+    let rect = SampleRect {
+        x: sx,
+        y: sy,
+        width: cw as usize,
+        height: ch as usize,
+    };
+    let channels = if raw.format.has_alpha() {
+        Channels::Rgba
+    } else {
+        Channels::Rgb
+    };
+
+    if hdr && raw.color.is_hdr() && raw.format.is_10bit() {
+        let mut buf = PixelBuffer::new_u16(cw, ch, channels, raw.color);
+        buf.set_ppm(out.ppm);
+        if let PixelBuffer::U16 { data, clli, .. } = &mut buf {
+            *clli = simd::unpack_10bit_to_u16(&raw, rect, channels, data)?;
+        }
+        return Ok(buf);
+    }
+
+    let mut buf = PixelBuffer::new_u8(cw, ch, channels);
+    buf.set_ppm(out.ppm);
+    if let PixelBuffer::U8 { data, .. } = &mut buf {
+        if raw.color.is_hdr() {
+            tonemap::tonemap_to_u8(&raw, rect, channels, data, tonemap)?;
+        } else {
+            simd::swizzle_to_u8(&raw, rect, channels, data)?;
+        }
+    }
+    Ok(buf)
+}
+
 /// Transforms captured outputs into the final pixel buffer for encoding.
 ///
-/// When `hdr` is true and the source frame is 10-bit HDR, preserves 10-bit data
-/// promoted to 16-bit RGB/RGBA (`[0, 65535]`) with its original `ColorDesc`.
-/// Otherwise, produces tightly packed 8-bit sRGB RGB/RGBA with the chosen tone mapper.
+/// When `hdr` is true and the single intersecting source frame is 10-bit HDR,
+/// preserves 10-bit data promoted to 16-bit RGB/RGBA (`[0, 65535]`) with its
+/// original `ColorDesc`. Otherwise, produces tightly packed 8-bit sRGB RGB/RGBA
+/// with the chosen tone mapper.
 pub fn process_outputs(
     outputs: &[CapturedOutput],
     crop_region: Option<Geometry>,
@@ -167,44 +294,19 @@ pub fn process_outputs(
     }
 
     if outputs.len() == 1 {
-        let out = &outputs[0];
-        let raw = out.as_raw();
-        let (sx, sy, cw, ch) = crop::resolve_single_crop(out, crop_region)?;
-        let rect = SampleRect {
-            x: sx,
-            y: sy,
-            width: cw as usize,
-            height: ch as usize,
-        };
-        let channels = if raw.format.has_alpha() {
-            Channels::Rgba
-        } else {
-            Channels::Rgb
-        };
-
-        if hdr && raw.color.is_hdr() && raw.format.is_10bit() {
-            let mut buf = PixelBuffer::new_u16(cw, ch, channels, raw.color);
-            buf.set_ppm(out.ppm);
-            if let PixelBuffer::U16 { data, clli, .. } = &mut buf {
-                *clli = simd::unpack_10bit_to_u16(&raw, rect, channels, data)?;
-            }
-            return Ok(buf);
-        }
-
-        let mut buf = PixelBuffer::new_u8(cw, ch, channels);
-        buf.set_ppm(out.ppm);
-        if let PixelBuffer::U8 { data, .. } = &mut buf {
-            if raw.color.is_hdr() {
-                tonemap::tonemap_to_u8(&raw, rect, channels, data, tonemap)?;
-            } else {
-                simd::swizzle_to_u8(&raw, rect, channels, data)?;
-            }
-        }
-        return Ok(buf);
+        return process_single_output(&outputs[0], crop_region, hdr, tonemap);
     }
 
     // Multi-output compositing into a unified canvas.
     let plan = crop::plan_composite(outputs, crop_region)?;
+
+    // If a selection on a multi-monitor setup only hits one monitor (e.g. `milk -s`),
+    // take the exact 1:1 single-output fast path to preserve HDR and avoid resampling.
+    if plan.slices.len() == 1 {
+        let out = &outputs[plan.slices[0].output_index];
+        return process_single_output(out, crop_region, hdr, tonemap);
+    }
+
     let any_alpha = plan
         .slices
         .iter()
@@ -215,13 +317,9 @@ pub fn process_outputs(
         Channels::Rgb
     };
     let ch_count = channels.count();
-    let best_ppm = plan
-        .slices
-        .iter()
-        .filter_map(|s| outputs[s.output_index].ppm)
-        .max_by_key(|(x, y)| (*x).max(*y));
+    let ppm_val = (plan.canvas_scale.max(1.0) * (96.0 / 0.0254)).round() as u32;
     let mut canvas = PixelBuffer::new_u8(plan.canvas_width, plan.canvas_height, channels);
-    canvas.set_ppm(best_ppm);
+    canvas.set_ppm(Some((ppm_val, ppm_val)));
     let PixelBuffer::U8 {
         data: canvas_data, ..
     } = &mut canvas
@@ -230,6 +328,8 @@ pub fn process_outputs(
     };
     let canvas_stride = plan.canvas_width as usize * ch_count;
 
+    // Overlapping/alpha-blended multi-monitor compositing is intentionally omitted:
+    // physical output layouts are disjoint rectangles, so direct slice writes suffice.
     for slice in &plan.slices {
         let out = &outputs[slice.output_index];
         let raw = out.as_raw();
@@ -257,6 +357,8 @@ pub fn process_outputs(
                 canvas_data[dst_off..dst_off + row_bytes]
                     .copy_from_slice(&temp[src_off..src_off + row_bytes]);
             }
+        } else if dw * 4 < sw * 3 || dh * 4 < sh * 3 {
+            blit_lanczos2(&temp, canvas_data, canvas_stride, slice, ch_count);
         } else {
             blit_bilinear(&temp, canvas_data, canvas_stride, slice, ch_count);
         }

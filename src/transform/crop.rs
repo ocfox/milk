@@ -19,6 +19,7 @@ pub struct BlitSlice {
 pub struct CompositePlan {
     pub canvas_width: u32,
     pub canvas_height: u32,
+    pub canvas_scale: f64,
     pub slices: Vec<BlitSlice>,
 }
 
@@ -124,17 +125,25 @@ pub fn plan_composite_dims(
         let dst_y0 = ((clipped.y - target.y) as f64 * target_scale)
             .round()
             .max(0.0) as usize;
-        let dst_x1 = ((clipped.right() - target.x) as f64 * target_scale)
-            .round()
-            .max(dst_x0 as f64 + 1.0) as usize;
-        let dst_y1 = ((clipped.bottom() - target.y) as f64 * target_scale)
-            .round()
-            .max(dst_y0 as f64 + 1.0) as usize;
-        let dst_w = (dst_x1 - dst_x0) as u32;
-        let dst_h = (dst_y1 - dst_y0) as u32;
 
-        canvas_w = canvas_w.max(dst_x1 as u32);
-        canvas_h = canvas_h.max(dst_y1 as u32);
+        // Avoid 1px bilinear blur caused by fractional-scale rounding mismatch
+        // (`round(x1*s) - round(x0*s) != round(w*sx)` or slight `sx != sy` from
+        // integer `xdg_output` logical sizes) when an output matches `target_scale`.
+        let same_scale_x = (target_scale - scale_x).abs() < 1e-3;
+        let same_scale_y = (target_scale - scale_y).abs() < 1e-3;
+        let dst_w = if same_scale_x {
+            src_w
+        } else {
+            ((clipped.width as f64 * target_scale).round() as u32).max(1)
+        };
+        let dst_h = if same_scale_y {
+            src_h
+        } else {
+            ((clipped.height as f64 * target_scale).round() as u32).max(1)
+        };
+
+        canvas_w = canvas_w.max(dst_x0 as u32 + dst_w);
+        canvas_h = canvas_h.max(dst_y0 as u32 + dst_h);
 
         slices.push(BlitSlice {
             output_index: idx,
@@ -152,6 +161,7 @@ pub fn plan_composite_dims(
     Ok(CompositePlan {
         canvas_width: canvas_w,
         canvas_height: canvas_h,
+        canvas_scale: target_scale,
         slices,
     })
 }
@@ -234,5 +244,18 @@ mod tests {
         assert_eq!(plan.slices[1].src_w, 300);
         assert_eq!(plan.slices[1].dst_x, 300);
         assert_eq!(plan.slices[1].dst_w, 300);
+    }
+
+    #[test]
+    fn fractional_same_scale_preserves_exact_1to1_dimensions() {
+        // Two 3840x2160 monitors at scale 1.7 -> xdg_output logical 2259x1271 (sx != sy).
+        let outputs = vec![
+            (rect(0, 0, 2259, 1271), 3840, 2160),
+            (rect(2259, 0, 2259, 1271), 3840, 2160),
+        ];
+        let plan = plan_composite_dims(&outputs, Some(rect(100, 0, 1000, 1271))).unwrap();
+        assert_eq!(plan.slices.len(), 1);
+        assert_eq!(plan.slices[0].src_w, plan.slices[0].dst_w);
+        assert_eq!(plan.slices[0].src_h, plan.slices[0].dst_h);
     }
 }

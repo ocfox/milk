@@ -8,7 +8,9 @@ pub enum PixelFormat {
     Xbgr8888,
     Abgr8888,
     Rgba8888,
+    Rgbx8888,
     Bgra8888,
+    Bgrx8888,
 
     Xrgb2101010,
     Argb2101010,
@@ -18,13 +20,24 @@ pub enum PixelFormat {
     Unsupported(u32),
 }
 
+const fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b > 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 impl PixelFormat {
     pub const DRM_FORMAT_ARGB8888: u32 = 0x34325241; // 'AR24'
     pub const DRM_FORMAT_XRGB8888: u32 = 0x34325258; // 'XR24'
     pub const DRM_FORMAT_ABGR8888: u32 = 0x34324241; // 'AB24'
     pub const DRM_FORMAT_XBGR8888: u32 = 0x34324258; // 'XB24'
     pub const DRM_FORMAT_RGBA8888: u32 = 0x34324152; // 'RA24'
+    pub const DRM_FORMAT_RGBX8888: u32 = 0x34325852; // 'RX24'
     pub const DRM_FORMAT_BGRA8888: u32 = 0x34324142; // 'BA24'
+    pub const DRM_FORMAT_BGRX8888: u32 = 0x34325842; // 'BX24'
 
     pub const DRM_FORMAT_ARGB2101010: u32 = 0x30335241; // 'AR30'
     pub const DRM_FORMAT_XRGB2101010: u32 = 0x30335258; // 'XR30'
@@ -40,12 +53,33 @@ impl PixelFormat {
             Self::DRM_FORMAT_ABGR8888 => Self::Abgr8888,
             Self::DRM_FORMAT_XBGR8888 => Self::Xbgr8888,
             Self::DRM_FORMAT_RGBA8888 => Self::Rgba8888,
+            Self::DRM_FORMAT_RGBX8888 => Self::Rgbx8888,
             Self::DRM_FORMAT_BGRA8888 => Self::Bgra8888,
+            Self::DRM_FORMAT_BGRX8888 => Self::Bgrx8888,
             Self::DRM_FORMAT_ARGB2101010 => Self::Argb2101010,
             Self::DRM_FORMAT_XRGB2101010 => Self::Xrgb2101010,
             Self::DRM_FORMAT_ABGR2101010 => Self::Abgr2101010,
             Self::DRM_FORMAT_XBGR2101010 => Self::Xbgr2101010,
             other => Self::Unsupported(other),
+        }
+    }
+
+    #[inline]
+    pub const fn bytes_per_pixel(self) -> u32 {
+        4
+    }
+
+    /// Computes a stride aligned to `lcm(4, bytes_per_pixel)` matching Pixman/compositor
+    /// alignment requirements (e.g. for future non-32bpp formats).
+    pub fn aligned_stride(self, width: u32) -> Option<u32> {
+        let bpp = self.bytes_per_pixel();
+        let lcm = 4 * bpp / gcd(4, bpp);
+        let raw = width.checked_mul(bpp)?;
+        let rem = raw % lcm;
+        if rem == 0 {
+            Some(raw)
+        } else {
+            raw.checked_add(lcm - rem)
         }
     }
 
@@ -83,10 +117,12 @@ impl PixelFormat {
             (Self::Argb2101010, true) => Some(3),
             (Self::Xrgb8888, _) => Some(10),
             (Self::Xbgr8888, _) => Some(11),
-            (Self::Abgr8888, _) => Some(12),
-            (Self::Argb8888, _) => Some(13),
-            (Self::Rgba8888, _) => Some(14),
-            (Self::Bgra8888, _) => Some(15),
+            (Self::Rgbx8888, _) => Some(12),
+            (Self::Bgrx8888, _) => Some(13),
+            (Self::Abgr8888, _) => Some(14),
+            (Self::Argb8888, _) => Some(15),
+            (Self::Rgba8888, _) => Some(16),
+            (Self::Bgra8888, _) => Some(17),
             (Self::Xbgr2101010, false) => Some(20),
             (Self::Xrgb2101010, false) => Some(21),
             (Self::Abgr2101010, false) => Some(22),
