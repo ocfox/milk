@@ -79,19 +79,32 @@ fn write_hdr_chunks<W: std::io::Write>(
     Ok(())
 }
 
-/// Encodes `buf` using pure-Rust `png 0.18` (`fdeflate` for level 0, `zlib-rs` for 1-9).
-pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
-    let (width, height) = buf.dimensions();
-    let mut out = Vec::with_capacity((width as usize * height as usize).min(16 * 1024 * 1024));
-    {
-        let mut encoder = Encoder::new(&mut out, width, height);
-        encoder.set_filter(Filter::Sub);
+    /// Encodes `buf` using pure-Rust `png 0.18` (`fdeflate` + `Filter::Up` for level 0,
+    /// `flate2`/`zlib-rs` + `Filter::Adaptive` for 1-8, `Filter::MinEntropy` for 9).
+    pub fn encode_png(buf: &PixelBuffer, level: u8) -> Result<Vec<u8>, MilkError> {
+        let (width, height) = buf.dimensions();
+        let mut out = Vec::with_capacity((width as usize * height as usize).min(16 * 1024 * 1024));
+        {
+            let mut encoder = Encoder::new(&mut out, width, height);
 
-        match level {
-            0 => encoder.set_deflate_compression(DeflateCompression::FdeflateUltraFast),
-            1..=9 => encoder.set_deflate_compression(DeflateCompression::Level(level)),
-            _ => encoder.set_compression(Compression::High),
-        }
+            match level {
+                0 => {
+                    encoder.set_deflate_compression(DeflateCompression::FdeflateUltraFast);
+                    encoder.set_filter(Filter::Up);
+                }
+                1..=8 => {
+                    encoder.set_deflate_compression(DeflateCompression::Level(level));
+                    encoder.set_filter(Filter::Adaptive);
+                }
+                9 => {
+                    encoder.set_deflate_compression(DeflateCompression::Level(9));
+                    encoder.set_filter(Filter::MinEntropy);
+                }
+                _ => {
+                    encoder.set_compression(Compression::High);
+                    encoder.set_filter(Filter::Adaptive);
+                }
+            }
 
         match buf {
             PixelBuffer::U8 {

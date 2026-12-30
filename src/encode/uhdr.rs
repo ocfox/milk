@@ -3,7 +3,7 @@ use crate::error::MilkError;
 use crate::model::color::TransferFunction;
 use crate::model::frame::PixelBuffer;
 use crate::transform::tonemap::{
-    bt2390_eetf, hlg_to_linear, pq_to_luminance, primaries_to_srgb_matrix, srgb_oetf,
+    apply_agx, bt2390_eetf, hlg_to_linear, pq_to_luminance, primaries_to_srgb_matrix, srgb_oetf,
 };
 use jpeg_encoder::{ColorType as JpegColor, Encoder as JpegEncoder};
 use rayon::prelude::*;
@@ -12,7 +12,6 @@ use ultrahdr_rs::{
     ColorGamut, ColorTransfer, GainMapConfig, PixelFormat as UhdrFormat, RawImage, Unstoppable,
 };
 
-const SDR_JPEG_QUALITY: u8 = 92;
 const GAINMAP_JPEG_QUALITY: u8 = 85;
 const GAINMAP_SCALE_FACTOR: u8 = 4;
 
@@ -23,6 +22,11 @@ fn encode_jpeg(
     color: JpegColor,
     quality: u8,
 ) -> Result<Vec<u8>, MilkError> {
+    if width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return Err(MilkError::Encode(format!(
+            "JPEG dimensions {width}x{height} exceed format maximum 65535x65535"
+        )));
+    }
     let mut out = Vec::with_capacity((width as usize * height as usize / 4).max(4096));
     let encoder = JpegEncoder::new(&mut out, quality);
     encoder
@@ -32,7 +36,7 @@ fn encode_jpeg(
 }
 
 /// Encodes a standard 8-bit sRGB JPEG (or strips alpha if present).
-pub fn encode_plain_jpeg(buf: &PixelBuffer) -> Result<Vec<u8>, MilkError> {
+pub fn encode_plain_jpeg(buf: &PixelBuffer, quality: u8) -> Result<Vec<u8>, MilkError> {
     match buf {
         PixelBuffer::U8 {
             width,
@@ -50,7 +54,7 @@ pub fn encode_plain_jpeg(buf: &PixelBuffer) -> Result<Vec<u8>, MilkError> {
                     .flat_map(|p| [p[0], p[1], p[2]])
                     .collect()
             };
-            encode_jpeg(&rgb, *width, *height, JpegColor::Rgb, SDR_JPEG_QUALITY)
+            encode_jpeg(&rgb, *width, *height, JpegColor::Rgb, quality)
         }
         PixelBuffer::U16 { .. } => Err(MilkError::Encode(
             "plain JPEG requires 8-bit SDR buffer; use -t uhdr or --hdr for Gain Map JPEG"
@@ -61,9 +65,13 @@ pub fn encode_plain_jpeg(buf: &PixelBuffer) -> Result<Vec<u8>, MilkError> {
 
 /// Encodes an Ultra HDR JPEG (ISO 21496-1 + Adobe XMP hdrgm + MPF) from a 16-bit HDR buffer,
 /// or a plain IEC 61966-2-1 sRGB JPEG when the source buffer is already 8-bit SDR.
-pub fn encode_uhdr(buf: &PixelBuffer, algo: ToneMapAlgo) -> Result<Vec<u8>, MilkError> {
+pub fn encode_uhdr(
+    buf: &PixelBuffer,
+    algo: ToneMapAlgo,
+    quality: u8,
+) -> Result<Vec<u8>, MilkError> {
     match buf {
-        PixelBuffer::U8 { .. } => encode_plain_jpeg(buf),
+        PixelBuffer::U8 { .. } => encode_plain_jpeg(buf, quality),
         PixelBuffer::U16 {
             width,
             height,
@@ -119,15 +127,22 @@ pub fn encode_uhdr(buf: &PixelBuffer, algo: ToneMapAlgo) -> Result<Vec<u8>, Milk
                         hdr_row[h_off + 12..h_off + 16].copy_from_slice(&1.0f32.to_le_bytes());
 
                         let d_off = x * 3;
-                        for (c, &v) in rgb.iter().enumerate() {
-                            let mapped = match algo {
-                                ToneMapAlgo::Clip => v.clamp(0.0, 1.0),
-                                ToneMapAlgo::Bt2390 | ToneMapAlgo::Agx => {
-                                    bt2390_eetf(v, ref_lum, src_min, src_max, 0.0, ref_lum)
-                                }
-                            };
+                        let mapped_rgb = match algo {
+                            ToneMapAlgo::Clip => [
+                                rgb[0].clamp(0.0, 1.0),
+                                rgb[1].clamp(0.0, 1.0),
+                                rgb[2].clamp(0.0, 1.0),
+                            ],
+                            ToneMapAlgo::Bt2390 => [
+                                bt2390_eetf(rgb[0], ref_lum, src_min, src_max, 0.0, ref_lum),
+                                bt2390_eetf(rgb[1], ref_lum, src_min, src_max, 0.0, ref_lum),
+                                bt2390_eetf(rgb[2], ref_lum, src_min, src_max, 0.0, ref_lum),
+                            ],
+                            ToneMapAlgo::Agx => apply_agx(rgb),
+                        };
+                        for (c, v) in mapped_rgb.into_iter().enumerate() {
                             sdr_row[d_off + c] =
-                                (srgb_oetf(mapped) * 255.0).round().clamp(0.0, 255.0) as u8;
+                                (srgb_oetf(v) * 255.0).round().clamp(0.0, 255.0) as u8;
                         }
                     }
                 });
@@ -168,7 +183,7 @@ pub fn encode_uhdr(buf: &PixelBuffer, algo: ToneMapAlgo) -> Result<Vec<u8>, Milk
             let (gainmap, metadata) = compute_gainmap(&hdr_img, &sdr_img, &gm_cfg, Unstoppable)
                 .map_err(|e| MilkError::Encode(e.to_string()))?;
 
-            let sdr_jpeg = encode_jpeg(&sdr_rgb, *width, *height, JpegColor::Rgb, SDR_JPEG_QUALITY)?;
+            let sdr_jpeg = encode_jpeg(&sdr_rgb, *width, *height, JpegColor::Rgb, quality)?;
             let gm_jpeg = encode_jpeg(
                 &gainmap.data,
                 gainmap.width,
@@ -195,7 +210,7 @@ mod tests {
         if let PixelBuffer::U8 { data, .. } = &mut buf {
             data.fill(128);
         }
-        let bytes = encode_plain_jpeg(&buf).unwrap();
+        let bytes = encode_plain_jpeg(&buf, 92).unwrap();
         assert_eq!(&bytes[0..2], &[0xFF, 0xD8]);
     }
 
@@ -217,7 +232,7 @@ mod tests {
                 max_fall: 500.0,
             });
         }
-        let bytes = encode_uhdr(&buf, ToneMapAlgo::Bt2390).unwrap();
+        let bytes = encode_uhdr(&buf, ToneMapAlgo::Bt2390, 92).unwrap();
         assert_eq!(&bytes[0..2], &[0xFF, 0xD8]);
         assert!(bytes.windows(5).any(|w| w == b"hdrgm"));
     }
