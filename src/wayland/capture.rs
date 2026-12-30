@@ -10,6 +10,13 @@ use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_shm::{Format as WlShmFormat, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::{
+    self, ExtForeignToplevelHandleV1,
+};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_list_v1::{
+    self, ExtForeignToplevelListV1,
+};
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
 use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
 use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{
@@ -34,35 +41,17 @@ pub struct OutputInfo {
     pub logical_h: u32,
     pub mode_w: u32,
     pub mode_h: u32,
-    pub phys_w_mm: i32,
-    pub phys_h_mm: i32,
     pub output_scale: i32,
 }
 
-const DEFAULT_DPI_PPM: f64 = 96.0 / 0.0254; // 96 DPI in pixels per meter
+const DEFAULT_DPI_PPM: f64 = 96.0 / 0.0254; // 96 DPI (CSS reference pixel) in pixels per meter
 
-fn compute_ppm(
-    out: &OutputInfo,
-    upright_w: u32,
-    upright_h: u32,
-) -> Option<(u32, u32)> {
-    if out.phys_w_mm > 0 && out.phys_h_mm > 0 {
-        // wl_output::Geometry reports physical size in unrotated panel orientation.
-        let panel_swapped = out.mode_w > 0
-            && out.mode_h > 0
-            && (out.mode_w > out.mode_h) != (upright_w > upright_h)
-            && out.mode_w != out.mode_h;
-        let (pw_mm, ph_mm) = if panel_swapped {
-            (out.phys_h_mm, out.phys_w_mm)
-        } else {
-            (out.phys_w_mm, out.phys_h_mm)
-        };
-        let px_x = (upright_w as f64 / (pw_mm as f64 / 1000.0)).round();
-        let px_y = (upright_h as f64 / (ph_mm as f64 / 1000.0)).round();
-        if px_x >= 1.0 && px_y >= 1.0 && px_x <= u32::MAX as f64 && px_y <= u32::MAX as f64 {
-            return Some((px_x as u32, px_y as u32));
-        }
-    }
+/// Computes square-pixel density matching modern PNG 3.0 / HiDPI conventions (`scale * 96 DPI`).
+///
+/// Uses `transform.is_swapped()` directly rather than guessing from aspect ratio, and emits
+/// square pixels (`px_x == px_y`) to avoid non-square EDID millimeter rounding artifacts.
+fn compute_ppm(out: &OutputInfo, buf_w: u32, buf_h: u32, transform: BufferTransform) -> Option<(u32, u32)> {
+    let (upright_w, _upright_h) = transform.upright_size(buf_w, buf_h);
     let scale = if out.logical_w > 0 {
         (upright_w as f64 / out.logical_w as f64).max(1.0)
     } else {
@@ -91,16 +80,15 @@ impl OutputInfo {
     }
 }
 
-struct State {
-    outputs: Vec<OutputInfo>,
-    xdg_outputs: Vec<(usize, ZxdgOutputV1)>,
-    shm: Option<WlShm>,
-    xdg_output_mgr: Option<ZxdgOutputManagerV1>,
-    capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
-    output_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
-    color_mgr_global: Option<(u32, u32)>,
-
-    // Active ext_image_copy_capture session state
+struct PendingCapture {
+    out: Option<OutputInfo>,
+    color: ColorDesc,
+    source: Option<ExtImageCaptureSourceV1>,
+    session: Option<ExtImageCopyCaptureSessionV1>,
+    frame: Option<ExtImageCopyCaptureFrameV1>,
+    shm_buf: Option<ShmBuffer>,
+    pixel_format: Option<PixelFormat>,
+    stride: u32,
     buf_width: u32,
     buf_height: u32,
     shm_formats: Vec<u32>,
@@ -111,16 +99,17 @@ struct State {
     transform: BufferTransform,
 }
 
-impl State {
-    fn new() -> Self {
+impl PendingCapture {
+    fn new(out: Option<OutputInfo>, color: ColorDesc) -> Self {
         Self {
-            outputs: Vec::new(),
-            xdg_outputs: Vec::new(),
-            shm: None,
-            xdg_output_mgr: None,
-            capture_mgr: None,
-            output_source_mgr: None,
-            color_mgr_global: None,
+            out,
+            color,
+            source: None,
+            session: None,
+            frame: None,
+            shm_buf: None,
+            pixel_format: None,
+            stride: 0,
             buf_width: 0,
             buf_height: 0,
             shm_formats: Vec::new(),
@@ -131,16 +120,42 @@ impl State {
             transform: BufferTransform::Normal,
         }
     }
+}
 
-    fn reset_capture(&mut self) {
-        self.buf_width = 0;
-        self.buf_height = 0;
-        self.shm_formats.clear();
-        self.constraints_done = false;
-        self.session_stopped = false;
-        self.frame_ready = false;
-        self.frame_failed = false;
-        self.transform = BufferTransform::Normal;
+struct ToplevelEntry {
+    handle: ExtForeignToplevelHandleV1,
+    identifier: Option<String>,
+}
+
+struct State {
+    outputs: Vec<OutputInfo>,
+    xdg_outputs: Vec<(usize, ZxdgOutputV1)>,
+    toplevels: Vec<ToplevelEntry>,
+    shm: Option<WlShm>,
+    xdg_output_mgr: Option<ZxdgOutputManagerV1>,
+    capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
+    output_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
+    toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+    toplevel_list: Option<ExtForeignToplevelListV1>,
+    color_mgr_global: Option<(u32, u32)>,
+    captures: Vec<PendingCapture>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            outputs: Vec::new(),
+            xdg_outputs: Vec::new(),
+            toplevels: Vec::new(),
+            shm: None,
+            xdg_output_mgr: None,
+            capture_mgr: None,
+            output_source_mgr: None,
+            toplevel_source_mgr: None,
+            toplevel_list: None,
+            color_mgr_global: None,
+            captures: Vec::new(),
+        }
     }
 }
 
@@ -171,8 +186,6 @@ impl Dispatch<WlRegistry, ()> for State {
                         logical_h: 0,
                         mode_w: 0,
                         mode_h: 0,
-                        phys_w_mm: 0,
-                        phys_h_mm: 0,
                         output_scale: 1,
                     });
                 }
@@ -204,6 +217,20 @@ impl Dispatch<WlRegistry, ()> for State {
                             (),
                         ));
                 }
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => {
+                    state.toplevel_source_mgr = Some(
+                        registry.bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ),
+                    );
+                }
+                "ext_foreign_toplevel_list_v1" => {
+                    state.toplevel_list =
+                        Some(registry.bind::<ExtForeignToplevelListV1, _, _>(name, 1, qh, ()));
+                }
                 "wp_color_manager_v1" => {
                     state.color_mgr_global = Some((name, version));
                 }
@@ -225,19 +252,11 @@ impl Dispatch<WlOutput, ()> for State {
         if let Some(entry) = state.outputs.iter_mut().find(|o| &o.wl_output == output) {
             match event {
                 wl_output::Event::Name { name } => entry.name = Some(name),
-                wl_output::Event::Geometry {
-                    x,
-                    y,
-                    physical_width,
-                    physical_height,
-                    ..
-                } => {
+                wl_output::Event::Geometry { x, y, .. } => {
                     if entry.logical_w == 0 {
                         entry.x = x;
                         entry.y = y;
                     }
-                    entry.phys_w_mm = physical_width;
-                    entry.phys_h_mm = physical_height;
                 }
                 wl_output::Event::Scale { factor } => {
                     entry.output_scale = factor.max(1);
@@ -253,8 +272,8 @@ impl Dispatch<WlOutput, ()> for State {
                         WEnum::Unknown(u) => (u & 1) != 0,
                     };
                     if is_current {
-                        entry.mode_w = width as u32;
-                        entry.mode_h = height as u32;
+                        entry.mode_w = width.max(0) as u32;
+                        entry.mode_h = height.max(0) as u32;
                     }
                 }
                 _ => {}
@@ -297,9 +316,51 @@ impl Dispatch<ZxdgOutputV1, usize> for State {
                 entry.logical_h = height.max(0) as u32;
             }
             zxdg_output_v1::Event::Name { name } => {
-                entry.name = Some(name);
+                // Per xdg-output-unstable-v1, prefer wl_output.name when available.
+                if entry.name.is_none() {
+                    entry.name = Some(name);
+                }
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtForeignToplevelListV1,
+        event: ext_foreign_toplevel_list_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
+            state.toplevels.push(ToplevelEntry {
+                handle: toplevel,
+                identifier: None,
+            });
+        }
+    }
+
+    wayland_client::event_created_child!(State, ExtForeignToplevelListV1, [
+        ext_foreign_toplevel_list_v1::EVT_TOPLEVEL_OPCODE => (ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        handle: &ExtForeignToplevelHandleV1,
+        event: ext_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } = event
+            && let Some(entry) = state.toplevels.iter_mut().find(|t| &t.handle == handle)
+        {
+            entry.identifier = Some(identifier);
         }
     }
 }
@@ -364,6 +425,18 @@ impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for State {
     }
 }
 
+impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtForeignToplevelImageCaptureSourceManagerV1,
+        _: wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<ExtImageCaptureSourceV1, ()> for State {
     fn event(
         _: &mut Self,
@@ -376,50 +449,56 @@ impl Dispatch<ExtImageCaptureSourceV1, ()> for State {
     }
 }
 
-impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for State {
+impl Dispatch<ExtImageCopyCaptureSessionV1, usize> for State {
     fn event(
         state: &mut Self,
         _: &ExtImageCopyCaptureSessionV1,
         event: ext_image_copy_capture_session_v1::Event,
-        _: &(),
+        idx: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(cap) = state.captures.get_mut(*idx) else {
+            return;
+        };
         match event {
             ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
-                state.buf_width = width;
-                state.buf_height = height;
+                cap.buf_width = width;
+                cap.buf_height = height;
             }
             ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
                 let raw = match format {
                     WEnum::Value(f) => f as u32,
                     WEnum::Unknown(u) => u,
                 };
-                state.shm_formats.push(raw);
+                cap.shm_formats.push(raw);
             }
             ext_image_copy_capture_session_v1::Event::Done => {
-                state.constraints_done = true;
+                cap.constraints_done = true;
             }
             ext_image_copy_capture_session_v1::Event::Stopped => {
-                state.session_stopped = true;
+                cap.session_stopped = true;
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
+impl Dispatch<ExtImageCopyCaptureFrameV1, usize> for State {
     fn event(
         state: &mut Self,
         _: &ExtImageCopyCaptureFrameV1,
         event: ext_image_copy_capture_frame_v1::Event,
-        _: &(),
+        idx: &usize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(cap) = state.captures.get_mut(*idx) else {
+            return;
+        };
         match event {
             ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
-                state.transform = match transform {
+                cap.transform = match transform {
                     WEnum::Value(Transform::Normal) => BufferTransform::Normal,
                     WEnum::Value(Transform::_90) => BufferTransform::Rot90,
                     WEnum::Value(Transform::_180) => BufferTransform::Rot180,
@@ -432,11 +511,11 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
                 };
             }
             ext_image_copy_capture_frame_v1::Event::Ready => {
-                state.frame_ready = true;
+                cap.frame_ready = true;
             }
             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
                 let _ = reason;
-                state.frame_failed = true;
+                cap.frame_failed = true;
             }
             _ => {}
         }
@@ -459,7 +538,165 @@ fn pick_best_format(formats: &[u32], prefer_10bit: bool) -> Result<(u32, PixelFo
         })
 }
 
-/// Captures one or more outputs using Sway 1.12+'s `ext-image-copy-capture-v1` protocol.
+fn run_capture_batch(
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    shm: &WlShm,
+    prefer_10bit: bool,
+) -> Result<Vec<CapturedOutput>, MilkError> {
+    let qh = queue.handle();
+
+    // 1. Wait for buffer constraints on all sessions in parallel.
+    while state
+        .captures
+        .iter()
+        .any(|c| !c.constraints_done && !c.session_stopped)
+    {
+        queue
+            .blocking_dispatch(state)
+            .map_err(|e| MilkError::CaptureFailed(e.to_string()))?;
+    }
+
+    // 2. Allocate SHM buffers and submit all frames together before dispatching.
+    let mut err: Option<MilkError> = None;
+    for idx in 0..state.captures.len() {
+        if state.captures[idx].session_stopped {
+            err = Some(MilkError::CaptureFailed(
+                "capture session stopped before buffer constraints".to_string(),
+            ));
+            break;
+        }
+        let want_10bit = prefer_10bit || state.captures[idx].color.is_hdr();
+        let (raw_fmt, pixel_format) =
+            match pick_best_format(&state.captures[idx].shm_formats, want_10bit) {
+                Ok(v) => v,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            };
+        let shm_format = match WlShmFormat::try_from(raw_fmt) {
+            Ok(f) => f,
+            Err(_) => {
+                err = Some(MilkError::UnsupportedFormat(raw_fmt));
+                break;
+            }
+        };
+        let width = state.captures[idx].buf_width;
+        let height = state.captures[idx].buf_height;
+        let Some(stride) = pixel_format.aligned_stride(width) else {
+            err = Some(MilkError::CaptureFailed("stride overflow".to_string()));
+            break;
+        };
+        let shm_buf = match ShmBuffer::new(
+            shm,
+            width as i32,
+            height as i32,
+            stride as i32,
+            shm_format,
+            &qh,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        };
+        let session = state.captures[idx].session.as_ref().unwrap().clone();
+        let frame = session.create_frame(&qh, idx);
+        frame.attach_buffer(shm_buf.wl_buffer());
+        frame.damage_buffer(0, 0, width as i32, height as i32);
+        frame.capture();
+        state.captures[idx].pixel_format = Some(pixel_format);
+        state.captures[idx].stride = stride;
+        state.captures[idx].shm_buf = Some(shm_buf);
+        state.captures[idx].frame = Some(frame);
+    }
+
+    if let Some(e) = err {
+        for mut cap in state.captures.drain(..) {
+            if let Some(f) = cap.frame.take() {
+                f.destroy();
+            }
+            if let Some(s) = cap.session.take() {
+                s.destroy();
+            }
+            if let Some(src) = cap.source.take() {
+                src.destroy();
+            }
+        }
+        return Err(e);
+    }
+
+    // 3. Wait for all submitted frames to complete concurrently.
+    while state
+        .captures
+        .iter()
+        .any(|c| !c.frame_ready && !c.frame_failed && !c.session_stopped)
+    {
+        queue
+            .blocking_dispatch(state)
+            .map_err(|e| MilkError::CaptureFailed(e.to_string()))?;
+    }
+
+    let mut results = Vec::with_capacity(state.captures.len());
+    let mut failed = false;
+    for mut cap in state.captures.drain(..) {
+        if let Some(f) = cap.frame.take() {
+            f.destroy();
+        }
+        if let Some(s) = cap.session.take() {
+            s.destroy();
+        }
+        if let Some(src) = cap.source.take() {
+            src.destroy();
+        }
+        if cap.frame_failed || cap.session_stopped {
+            failed = true;
+            continue;
+        }
+        let shm_buf = cap.shm_buf.take().unwrap();
+        let pixel_format = cap.pixel_format.unwrap();
+        let (upright_w, upright_h) = cap.transform.upright_size(cap.buf_width, cap.buf_height);
+        let (logical_rect, ppm) = if let Some(ref out) = cap.out {
+            (
+                out.logical_rect(),
+                compute_ppm(out, cap.buf_width, cap.buf_height, cap.transform),
+            )
+        } else {
+            (
+                Geometry {
+                    x: 0,
+                    y: 0,
+                    width: upright_w,
+                    height: upright_h,
+                },
+                None,
+            )
+        };
+        results.push(CapturedOutput {
+            logical_rect,
+            width: cap.buf_width,
+            height: cap.buf_height,
+            stride: cap.stride,
+            format: pixel_format,
+            transform: cap.transform,
+            color: cap.color,
+            ppm,
+            shm: shm_buf,
+        });
+    }
+
+    if failed {
+        return Err(MilkError::CaptureFailed(
+            "compositor reported ext-image-copy-capture frame failure".to_string(),
+        ));
+    }
+
+    Ok(results)
+}
+
+/// Captures one or more outputs concurrently using Sway 1.12+'s `ext-image-copy-capture-v1`.
 pub fn capture_outputs(
     target_name: Option<&str>,
     geometry: Option<Geometry>,
@@ -533,94 +770,101 @@ pub fn capture_outputs(
         ext_image_copy_capture_manager_v1::Options::empty()
     };
 
-    let mut captured = Vec::with_capacity(targets.len());
-
-    for out in targets {
+    for (idx, out) in targets.into_iter().enumerate() {
         let color: ColorDesc = if let Some((cm_name, cm_ver)) = state.color_mgr_global {
             query_output_color(&conn, cm_name, cm_ver, &out.wl_output)
         } else {
             ColorDesc::default()
         };
-
-        state.reset_capture();
         let source = source_mgr.create_source(&out.wl_output, &qh, ());
-        let session = capture_mgr.create_session(&source, options, &qh, ());
-
-        while !state.constraints_done && !state.session_stopped {
-            queue
-                .blocking_dispatch(&mut state)
-                .map_err(|e| MilkError::CaptureFailed(e.to_string()))?;
-        }
-        if state.session_stopped {
-            session.destroy();
-            source.destroy();
-            return Err(MilkError::CaptureFailed(
-                "capture session stopped before buffer constraints".to_string(),
-            ));
-        }
-
-        let want_10bit = prefer_10bit || color.is_hdr();
-        let (raw_fmt, pixel_format) = pick_best_format(&state.shm_formats, want_10bit)?;
-        let shm_format = WlShmFormat::try_from(raw_fmt)
-            .map_err(|_| MilkError::UnsupportedFormat(raw_fmt))?;
-
-        let width = state.buf_width;
-        let height = state.buf_height;
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| MilkError::CaptureFailed("stride overflow".to_string()))?;
-
-        let shm_buf = ShmBuffer::new(
-            &shm,
-            width as i32,
-            height as i32,
-            stride as i32,
-            shm_format,
-            &qh,
-        )?;
-
-        let frame = session.create_frame(&qh, ());
-        frame.attach_buffer(shm_buf.wl_buffer());
-        frame.damage_buffer(0, 0, width as i32, height as i32);
-        frame.capture();
-
-        while !state.frame_ready && !state.frame_failed && !state.session_stopped {
-            queue
-                .blocking_dispatch(&mut state)
-                .map_err(|e| MilkError::CaptureFailed(e.to_string()))?;
-        }
-
-        let transform = state.transform;
-        let failed = state.frame_failed || state.session_stopped;
-        frame.destroy();
-        session.destroy();
-        source.destroy();
-
-        if failed {
-            return Err(MilkError::CaptureFailed(
-                "compositor reported ext-image-copy-capture frame failure".to_string(),
-            ));
-        }
-
-        let (upright_w, upright_h) = transform.upright_size(width, height);
-        let ppm = compute_ppm(&out, upright_w, upright_h);
-
-        captured.push(CapturedOutput {
-            logical_rect: out.logical_rect(),
-            width,
-            height,
-            stride,
-            format: pixel_format,
-            transform,
-            color,
-            ppm,
-            shm: shm_buf,
-        });
+        let session = capture_mgr.create_session(&source, options, &qh, idx);
+        let mut pending = PendingCapture::new(Some(out), color);
+        pending.source = Some(source);
+        pending.session = Some(session);
+        state.captures.push(pending);
     }
+
+    let captured = run_capture_batch(&mut queue, &mut state, &shm, prefer_10bit);
 
     for (_, xo) in state.xdg_outputs.drain(..) {
         xo.destroy();
     }
+    let _ = queue.roundtrip(&mut state);
 
-    Ok(captured)
+    captured
+}
+
+/// Captures a single foreign toplevel window via `ext-foreign-toplevel-image-capture-source-v1`.
+pub fn capture_toplevel(
+    identifier: &str,
+    cursor: bool,
+    prefer_10bit: bool,
+) -> Result<CapturedOutput, MilkError> {
+    let conn = Connection::connect_to_env().map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
+    let mut queue: EventQueue<State> = conn.new_event_queue();
+    let qh = queue.handle();
+    let mut state = State::new();
+
+    let _registry = conn.display().get_registry(&qh, ());
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
+    // Second roundtrip delivers `identifier` events for all listed toplevel handles.
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
+
+    let shm = state
+        .shm
+        .clone()
+        .ok_or(MilkError::MissingGlobal("wl_shm"))?;
+    let capture_mgr = state
+        .capture_mgr
+        .clone()
+        .ok_or(MilkError::MissingGlobal("ext_image_copy_capture_manager_v1"))?;
+    let toplevel_source_mgr = state.toplevel_source_mgr.clone().ok_or(MilkError::MissingGlobal(
+        "ext_foreign_toplevel_image_capture_source_manager_v1",
+    ))?;
+    let _list = state
+        .toplevel_list
+        .clone()
+        .ok_or(MilkError::MissingGlobal("ext_foreign_toplevel_list_v1"))?;
+
+    let Some(entry) = state
+        .toplevels
+        .iter()
+        .find(|t| t.identifier.as_deref() == Some(identifier))
+    else {
+        return Err(MilkError::CaptureFailed(format!(
+            "foreign toplevel not found: {identifier}"
+        )));
+    };
+
+    let options = if cursor {
+        ext_image_copy_capture_manager_v1::Options::PaintCursors
+    } else {
+        ext_image_copy_capture_manager_v1::Options::empty()
+    };
+
+    let source = toplevel_source_mgr.create_source(&entry.handle, &qh, ());
+    let session = capture_mgr.create_session(&source, options, &qh, 0);
+    let mut pending = PendingCapture::new(None, ColorDesc::default());
+    pending.source = Some(source);
+    pending.session = Some(session);
+    state.captures.push(pending);
+
+    let mut captured = run_capture_batch(&mut queue, &mut state, &shm, prefer_10bit)?;
+
+    for t in state.toplevels.drain(..) {
+        t.handle.destroy();
+    }
+    if let Some(list) = state.toplevel_list.take() {
+        list.stop();
+        list.destroy();
+    }
+    let _ = queue.roundtrip(&mut state);
+
+    captured
+        .pop()
+        .ok_or_else(|| MilkError::CaptureFailed("empty toplevel capture result".to_string()))
 }
