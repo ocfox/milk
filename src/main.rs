@@ -23,34 +23,53 @@ fn run() -> Result<(), MilkError> {
 
     let keep_hdr = config.hdr || config.format == cli::ImageFormat::Uhdr;
     let start = Instant::now();
-    let outputs = wayland::capture::capture_outputs(
-        config.output.as_deref(),
-        if config.select {
-            None
-        } else {
-            config.geometry
-        },
-        config.cursor,
-        keep_hdr,
-    )?;
-    let cap_ms = start.elapsed().as_secs_f64() * MS_PER_SEC;
-
-    let geometry = if config.select {
-        match wayland::overlay::select_region(&outputs, config.tonemap)? {
-            Some(rect) => Some(rect),
-            None => return Err(MilkError::Cancelled),
-        }
+    let (outputs, geometry, cap_ms) = if let Some(ref id) = config.toplevel {
+        let cap = wayland::capture::capture_toplevel(id, config.cursor, keep_hdr)?;
+        (vec![cap], None, start.elapsed().as_secs_f64() * MS_PER_SEC)
     } else {
-        config.geometry
+        let outputs = wayland::capture::capture_outputs(
+            config.output.as_deref(),
+            if config.select {
+                None
+            } else {
+                config.geometry
+            },
+            config.cursor,
+            keep_hdr,
+        )?;
+        let cap_ms = start.elapsed().as_secs_f64() * MS_PER_SEC;
+        if config.select {
+            let windows = wayland::sway::query_visible_windows();
+            match wayland::overlay::select_region(&outputs, windows, config.tonemap)? {
+                Some(rect) => {
+                    // Always crop the already-captured freeze-frame (full HiDPI physical
+                    // resolution + exact WYSIWYG rect). Sway's toplevel capture source
+                    // currently returns 1x logical buffer sizes with CSD shadows.
+                    (outputs, Some(rect), cap_ms)
+                }
+                None => return Err(MilkError::Cancelled),
+            }
+        } else {
+            (outputs, config.geometry, cap_ms)
+        }
     };
+    encode_and_emit(&outputs, geometry, keep_hdr, &config, cap_ms)
+}
 
+fn encode_and_emit(
+    outputs: &[model::frame::CapturedOutput],
+    geometry: Option<model::pixel::Geometry>,
+    keep_hdr: bool,
+    config: &cli::Config,
+    cap_ms: f64,
+) -> Result<(), MilkError> {
     let t_xform = Instant::now();
-    let pixels = transform::process_outputs(&outputs, geometry, keep_hdr, config.tonemap)?;
+    let pixels = transform::process_outputs(outputs, geometry, keep_hdr, config.tonemap)?;
     let xform_ms = t_xform.elapsed().as_secs_f64() * MS_PER_SEC;
 
     let (w, h) = pixels.dimensions();
     let t_enc = Instant::now();
-    let encoded = encode::encode(&pixels, &config)?;
+    let encoded = encode::encode(&pixels, config)?;
     let enc_ms = t_enc.elapsed().as_secs_f64() * MS_PER_SEC;
     let total_ms = cap_ms + xform_ms + enc_ms;
 

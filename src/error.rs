@@ -14,7 +14,6 @@ pub enum MilkError {
     Syscall(rustix::io::Errno),
     Encode(String),
     Clipboard(String),
-    NoOutputSpecified,
     Cancelled,
 }
 
@@ -32,9 +31,6 @@ impl fmt::Display for MilkError {
             Self::Syscall(err) => write!(f, "syscall error: {err}"),
             Self::Encode(msg) => write!(f, "encode failed: {msg}"),
             Self::Clipboard(msg) => write!(f, "clipboard error: {msg}"),
-            Self::NoOutputSpecified => {
-                write!(f, "no output specified (pass a path, '-', '--stdout', or '--copy')")
-            }
             Self::Cancelled => write!(f, "selection cancelled"),
         }
     }

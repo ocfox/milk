@@ -201,6 +201,8 @@ struct OverlayState {
 
     active_output_idx: Option<usize>,
     press_output_idx: Option<usize>,
+    windows: Vec<Geometry>,
+    hovered_window: Option<Geometry>,
     cursor_pos: (i32, i32),
     drag_start: Option<(i32, i32)>,
     selection: Option<Geometry>,
@@ -211,7 +213,7 @@ struct OverlayState {
 }
 
 impl OverlayState {
-    fn new() -> Self {
+    fn new(windows: Vec<Geometry>) -> Self {
         Self {
             compositor: None,
             subcompositor: None,
@@ -233,6 +235,8 @@ impl OverlayState {
             cursor_shape_dev: None,
             active_output_idx: None,
             press_output_idx: None,
+            windows,
+            hovered_window: None,
             cursor_pos: (0, 0),
             drag_start: None,
             selection: None,
@@ -243,8 +247,23 @@ impl OverlayState {
         }
     }
 
+    fn find_window_at(&self, x: i32, y: i32) -> Option<Geometry> {
+        self.windows
+            .iter()
+            .copied()
+            .find(|w| x >= w.x && x < w.right() && y >= w.y && y < w.bottom())
+    }
+
+    fn active_highlight(&self) -> Option<Geometry> {
+        if self.drag_start.is_some() {
+            self.selection
+        } else {
+            self.hovered_window
+        }
+    }
+
     fn flush_selection(&mut self, qh: &QueueHandle<Self>) {
-        let sel = self.selection;
+        let sel = self.active_highlight();
         let mut arm_surface: Option<WlSurface> = None;
         for s in &mut self.surfaces {
             if s.configured && s.update_selection(sel, false) {
@@ -261,6 +280,20 @@ impl OverlayState {
             surf.commit();
         }
         self.dirty = false;
+    }
+
+    fn update_hover(&mut self, qh: &QueueHandle<Self>) {
+        let (cx, cy) = self.cursor_pos;
+        let next = self.find_window_at(cx, cy);
+        if next == self.hovered_window {
+            return;
+        }
+        self.hovered_window = next;
+        if self.frame_pending {
+            self.dirty = true;
+        } else {
+            self.flush_selection(qh);
+        }
     }
 
     fn update_drag(&mut self, qh: &QueueHandle<Self>) {
@@ -381,11 +414,12 @@ fn create_overlay_layer(
 
 /// Shows a freeze-frame `zwlr_layer_shell_v1` overlay across all captured outputs.
 ///
-/// Zero-copy aliases `Xrgb8888` `memfd` buffers when possible, writes HDR previews
-/// directly into SHM with no extra intermediate buffer, and coalesces drag commits
-/// to the display refresh rate via `wl_surface.frame`.
+/// Uses a dedicated Wayland connection so layer-shell/input dispatch stays completely
+/// decoupled from capture sessions. Hovering highlights visible windows from Sway IPC;
+/// clicking selects that window, dragging selects a free-form region.
 pub fn select_region(
     captured: &[CapturedOutput],
+    windows: Vec<Geometry>,
     algo: ToneMapAlgo,
 ) -> Result<Option<Geometry>, MilkError> {
     if captured.is_empty() {
@@ -397,7 +431,7 @@ pub fn select_region(
     let conn = Connection::connect_to_env().map_err(|e| MilkError::WaylandConnect(e.to_string()))?;
     let mut queue: EventQueue<OverlayState> = conn.new_event_queue();
     let qh = queue.handle();
-    let mut state = OverlayState::new();
+    let mut state = OverlayState::new(windows);
 
     let _registry = conn.display().get_registry(&qh, ());
     queue
@@ -600,6 +634,7 @@ pub fn select_region(
         state
             .selection
             .filter(|g| g.width as i32 >= MIN_SELECTION_PX && g.height as i32 >= MIN_SELECTION_PX)
+            .or(state.hovered_window)
             .or_else(|| {
                 state
                     .press_output_idx
@@ -747,6 +782,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for OverlayState {
         match event {
             zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
                 layer_surface.ack_configure(serial);
+                let highlight = state.active_highlight();
                 if let Some(s) = state.surfaces.get_mut(*idx) {
                     if !s.configured {
                         s.configured = true;
@@ -755,7 +791,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for OverlayState {
                         s.surface.attach(Some(s.preview.wl_buffer()), 0, 0);
                         s.viewport.set_destination(lw, lh);
                     }
-                    s.update_selection(state.selection, true);
+                    s.update_selection(highlight, true);
                     s.surface.commit();
                 }
             }
@@ -808,6 +844,9 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                         r.x + surface_x.round() as i32,
                         r.y + surface_y.round() as i32,
                     );
+                    if state.drag_start.is_none() {
+                        state.update_hover(qh);
+                    }
                 }
                 if let Some(ref dev) = state.cursor_shape_dev {
                     dev.set_shape(serial, CursorShape::Crosshair);
@@ -824,7 +863,11 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                         r.x + surface_x.round() as i32,
                         r.y + surface_y.round() as i32,
                     );
-                    state.update_drag(qh);
+                    if state.drag_start.is_some() {
+                        state.update_drag(qh);
+                    } else {
+                        state.update_hover(qh);
+                    }
                 }
             }
             wl_pointer::Event::Button {
@@ -835,6 +878,7 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                 WEnum::Value(wl_pointer::ButtonState::Pressed) => {
                     state.press_output_idx = state.active_output_idx;
                     state.drag_start = Some(state.cursor_pos);
+                    state.hovered_window = state.find_window_at(state.cursor_pos.0, state.cursor_pos.1);
                     state.update_drag(qh);
                 }
                 WEnum::Value(wl_pointer::ButtonState::Released) if state.drag_start.is_some() => {
