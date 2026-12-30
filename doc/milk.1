@@ -1,0 +1,201 @@
+.TH MILK 1 "2026-12-30" "milk 0.2.0" "User Commands"
+.SH NAME
+milk \- Wayland screenshot utility aimed at Sway 1.12+
+.SH SYNOPSIS
+.B milk
+[\fIoptions\fR...]
+[\fItarget\fR]
+.SH DESCRIPTION
+.B milk
+captures screenshots from Wayland compositors that implement
+.BR ext-image-copy-capture-v1 .
+It does not support
+.BR wlr-screencopy-v1 .
+.PP
+If no
+.IR target ,
+.BR \-\-stdout ,
+or
+.B \-\-copy
+is given,
+.B milk
+writes a timestamped file to
+.BR $MILK_DEFAULT_DIR ,
+falling back to
+.B XDG_PICTURES_DIR
+and then the current working directory.
+A target of
+.B \-
+writes raw image bytes to standard output.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-cursor
+Include cursors in the screenshot.
+.TP
+.BR \-s ", " \-\-select
+Show a freeze-frame interactive overlay.
+When
+.B SWAYSOCK
+is available, hovering highlights visible windows, clicking captures the
+highlighted window from the frozen frame, and dragging selects a region.
+Press
+.B Esc
+to cancel.
+Mutually exclusive with
+.BR \-g " and " \-T .
+.TP
+.BR \-g ", " \-\-geometry " \fIgeometry\fR"
+Capture a specific logical region in the form
+.RI \(dq X,Y\ WxH \(dq
+(compatible with
+.BR slurp (1)).
+Pass
+.B \-
+to read a single geometry line from standard input.
+Mutually exclusive with
+.BR \-s " and " \-T .
+.TP
+.BR \-o ", " \-\-output " \fIname\fR"
+Capture a specific Wayland output by name (for example,
+.BR DP-1 ).
+Mutually exclusive with
+.BR \-T .
+.TP
+.BR \-T ", " \-\-toplevel " \fIidentifier\fR"
+Capture a single foreign toplevel via
+.BR ext-foreign-toplevel-image-capture-source-v1 .
+Note that Sway 1.12 currently provides 1x logical buffer sizes for this source.
+Mutually exclusive with
+.BR \-o ", " \-g ", and " \-s .
+.TP
+.BR \-t ", " \-\-format " \fIformat\fR"
+Output format:
+.BR png ,
+.BR ppm ,
+.BR jxl ,
+.BR jpg " (or " jpeg ),
+or
+.BR uhdr .
+When omitted, the format is inferred from the target file extension, defaulting
+to
+.BR png .
+.TP
+.B \-\-hdr
+Preserve native 10/16-bit HDR data when capturing an HDR output.
+Emits PNG 3.0
+.BR cICP / mDCV / cLLI
+chunks, Rec.2100 JXL, 16-bit big-endian PPM, or UltraHDR when combined with
+.BR jpg .
+.TP
+.BR \-\-tonemap " \fIalgo\fR"
+HDR-to-SDR tone mapping algorithm:
+.B bt2390
+(default),
+.BR clip ,
+or
+.BR agx .
+.TP
+.BR \-l ", " \-\-level " \fIlevel\fR"
+PNG compression level from
+.B 0
+to
+.B 9
+(default:
+.BR 0 ).
+Level 0 uses
+.B fdeflate
+with the
+.B Up
+filter; levels 1\(en8 use
+.B flate2 / zlib-rs
+with adaptive filtering; level 9 uses minimum-entropy filtering.
+.TP
+.BR \-q ", " \-\-quality " \fIquality\fR"
+JPEG / UltraHDR base quality from
+.B 1
+to
+.B 100
+(default:
+.BR 92 ).
+Values of 90 or higher use 4:4:4 chroma subsampling.
+.TP
+.BR \-\-jxl\-speed " \fIspeed\fR"
+JXL encoding speed from
+.B 1
+(fastest, default) to
+.B 10
+(slowest).
+.TP
+.B \-\-jxl\-lossy
+Use lossy VarDCT compression for JXL instead of lossless encoding.
+.TP
+.BR \-\-jxl\-quality " \fIdistance\fR"
+Target butteraugli distance for lossy JXL (default:
+.BR 1.0 ;
+lower values yield higher quality).
+.TP
+.BR \-\-delay " \fIseconds\fR"
+Wait
+.I seconds
+before capturing.
+.TP
+.BR \-C ", " \-\-copy
+Copy the encoded image to the Wayland clipboard using a detached background
+process speaking
+.BR ext-data-control-v1 .
+.TP
+.B \-\-stdout
+Write encoded image bytes to standard output.
+.TP
+.BR \-v ", " \-\-verbose
+Print capture, transform, and encode timings to standard error.
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.SH ENVIRONMENT
+.TP
+.B MILK_DEFAULT_DIR
+Directory used for timestamped screenshots when no output target is specified.
+Overrides
+.BR XDG_PICTURES_DIR .
+.TP
+.B XDG_PICTURES_DIR
+Fallback directory read from
+.I $XDG_CONFIG_HOME/user-dirs.dirs
+(or
+.IR $HOME/.config/user-dirs.dirs ).
+.TP
+.B SWAYSOCK
+Optional Sway IPC socket path used by
+.B \-\-select
+to highlight visible windows for click-to-capture.
+.SH EXAMPLES
+.TP
+Capture all outputs to a timestamped PNG:
+.B milk
+.TP
+Interactively select a window or region and copy to the clipboard:
+.B milk \-s \-C
+.TP
+Read a region from slurp and write lossless JXL:
+.B slurp | milk \-g \- out.jxl
+.TP
+Stream Netpbm P6 PPM to standard output:
+.B milk \-t ppm \-
+.SH NOTES
+.PP
+PNG files include square-pixel
+.B pHYs
+density metadata
+.RI ( scale\ *\ 96\ DPI )
+along with
+.B sRGB
+and
+.B cICP
+color tags.
+Multi-output captures align to the highest intersecting output scale factor;
+disjoint outputs are assumed, so overlapping alpha compositing is not performed.
+.SH SEE ALSO
+.BR grim (1),
+.BR slurp (1),
+.BR sway (1)
